@@ -38,7 +38,20 @@ class DomainEvidenceBuilderTest {
                 List.of(new EdgeDto("o.C", "o.S")), List.of());
         var evidence = DomainEvidenceBuilder.forCapabilityDetail(detail);
         assertEquals(3, evidence.size()); // 2 CLASS + 1 EDGE
-        assertTrue(evidence.stream().anyMatch(e -> "EDGE".equals(e.getKind())));
+        var edge = evidence.stream().filter(e -> "EDGE".equals(e.getKind())).findFirst().orElseThrow();
+        assertEquals("CALLS", edge.getRel());
+    }
+
+    @Test
+    void forCapabilitiesDeduplicatesEntryClasses() {
+        var caps = List.of(
+                new CapabilitySummaryDto("GET /orders", "GET /orders", "d",
+                        "order", "订单", "o.OrderController#list()", "o.OrderController", "HTTP", 2),
+                new CapabilitySummaryDto("POST /orders", "POST /orders", "d",
+                        "order", "订单", "o.OrderController#create()", "o.OrderController", "HTTP", 3));
+        var evidence = DomainEvidenceBuilder.forCapabilities(caps);
+        assertEquals(1, evidence.size());
+        assertEquals("o.OrderController", evidence.get(0).getFrom());
     }
 
     @Test

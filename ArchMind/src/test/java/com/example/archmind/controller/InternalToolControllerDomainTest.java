@@ -91,6 +91,7 @@ class InternalToolControllerDomainTest {
 
         assertFalse(env.isOk());
         assertTrue(env.getNote().contains("缺少参数 capabilityUid"));
+        assertEquals(7L, env.getGraphRev());
         verify(domainQueryService, never()).capabilityDetail(any(), any());
     }
 
@@ -137,6 +138,7 @@ class InternalToolControllerDomainTest {
 
         assertFalse(env.isOk());
         assertEquals("图未就绪", env.getNote());
+        assertEquals(7L, env.getGraphRev());
     }
 
     private CapabilitySummaryDto cap(String uid) {
