@@ -21,6 +21,12 @@ import httpx
 
 from app.config import INTERNAL_TOKEN_HEADER, settings
 from app.models.capability import CapabilityCardPage
+from app.models.domain import (
+    CapabilityDetail,
+    CapabilitySummary,
+    DomainDetail,
+    DomainSummary,
+)
 from app.models.tool import (
     BriefResponse,
     CallChain,
@@ -63,6 +69,10 @@ _PATH_METHOD_BODY = f"{_PREFIX}/method-body"
 _PATH_CLASSES_PAGE = f"{_PREFIX}/classes/page"
 _PATH_CLASSES_CARDS = f"{_PREFIX}/classes/cards"
 _PATH_CAPABILITY_CARDS = f"{_PREFIX}/capabilities/cards"
+_PATH_DOMAINS = f"{_PREFIX}/domains"
+_PATH_DOMAIN = f"{_PREFIX}/domain"
+_PATH_CAPABILITIES = f"{_PREFIX}/capabilities"
+_PATH_CAPABILITY = f"{_PREFIX}/capability"
 _PATH_DESCRIBE_STATUS = "/internal/describe/status"
 _PATH_BRIEF = "/internal/mcp/brief"
 
@@ -263,6 +273,45 @@ class JavaClient:
             params={"projectId": project_id, "target": target},
         )
         return ToolEnvelope[BriefResponse].model_validate(resp.json())
+
+    # ── R9：领域/能力两级下钻 ──────────────────────────────────────────────
+
+    async def list_domains(self, project_id: int) -> ToolEnvelope[list[DomainSummary]]:
+        """全部业务领域一句话摘要。领域 uid 只用于导航，不可引用。"""
+        resp = await self._send("GET", _PATH_DOMAINS, params={"projectId": project_id})
+        return ToolEnvelope[list[DomainSummary]].model_validate(resp.json())
+
+    async def get_domain(self, project_id: int, area_uid: str) -> ToolEnvelope[DomainDetail]:
+        """单个领域详情：领域摘要 + 能力清单 + 跨领域调用。"""
+        resp = await self._send(
+            "GET", _PATH_DOMAIN, params={"projectId": project_id, "areaUid": area_uid}
+        )
+        return ToolEnvelope[DomainDetail].model_validate(resp.json())
+
+    async def list_capabilities(
+        self, project_id: int, area_uid: str | None = None, limit: int = 40
+    ) -> ToolEnvelope[list[CapabilitySummary]]:
+        """能力平铺清单，可按领域过滤；超出 limit 时 Java 返回 truncated=true。"""
+        params: dict[str, Any] = {"projectId": project_id, "limit": limit}
+        if area_uid:
+            params["areaUid"] = area_uid
+        resp = await self._send("GET", _PATH_CAPABILITIES, params=params)
+        return ToolEnvelope[list[CapabilitySummary]].model_validate(resp.json())
+
+    async def get_capability(
+        self, project_id: int, capability_uid: str
+    ) -> ToolEnvelope[CapabilityDetail]:
+        """单个能力详情：入口、成员类、成员边、跨领域调用。
+
+        `capability_uid` 是**不透明**字符串（可能含空格、`/`、`#`），只能放
+        query 交给 httpx 编码 —— 不要拼进 path，也不要 trim 或 quote。
+        """
+        resp = await self._send(
+            "GET",
+            _PATH_CAPABILITY,
+            params={"projectId": project_id, "capabilityUid": capability_uid},
+        )
+        return ToolEnvelope[CapabilityDetail].model_validate(resp.json())
 
     # ── 唯一的 HTTP 出口 ────────────────────────────────────────────────────
     # 这里是Java client的唯一HTTP出口，所有工具方法全部复用这个发送方法完成网络请求
