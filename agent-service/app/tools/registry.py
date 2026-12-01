@@ -56,7 +56,7 @@ class ToolSpec:
     input_schema: dict[str, Any]
 
 
-# ==================== 五个执行体 ====================
+# ==================== 九个执行体 ====================
 
 
 async def _overview(
@@ -117,6 +117,37 @@ async def _method_body(
     )
 
 
+# ---- R9：领域/能力两级下钻（起点都不是类 uid，故全部 needs_anchor=False）----
+
+
+async def _list_domains(
+    client: JavaClient, ctx: ToolContext, args: dict[str, Any]
+) -> ToolEnvelope[Any]:
+    return await client.list_domains(ctx.project_id)
+
+
+async def _get_domain(
+    client: JavaClient, ctx: ToolContext, args: dict[str, Any]
+) -> ToolEnvelope[Any]:
+    return await client.get_domain(ctx.project_id, args["areaUid"])
+
+
+async def _list_capabilities(
+    client: JavaClient, ctx: ToolContext, args: dict[str, Any]
+) -> ToolEnvelope[Any]:
+    return await client.list_capabilities(
+        ctx.project_id, area_uid=args.get("areaUid"), limit=args["limit"]
+    )
+
+
+async def _get_capability(
+    client: JavaClient, ctx: ToolContext, args: dict[str, Any]
+) -> ToolEnvelope[Any]:
+    # capabilityUid 是不透明字符串（可含空格、`/`、`#`）——
+    # 原样交给 client 放进 query，不在这里 trim、quote 或切分。
+    return await client.get_capability(ctx.project_id, args["capabilityUid"])
+
+
 # ==================== 两张表 ====================
 
 
@@ -168,6 +199,44 @@ TOOLS: dict[str, ToolSpec] = {
             "只想知道谁调用谁时不要用，改用 call-chain。"
         ),
         input_schema=TOOL_SCHEMAS["method-body"],
+    ),
+    # ── R9：领域/能力两级下钻 ─────────────────────────────────────────────
+    "list-domains": ToolSpec(
+        "list-domains", _list_domains, needs_anchor=False,
+        description=(
+            "列出项目里全部业务领域的一句话摘要（能力数、类数）。不需要锚点。"
+            "用户问“这个项目有哪些业务 / 某业务在哪”且没有明确领域时先用它；"
+            "已经知道领域 uid、要看该领域能力时改用 get-domain。"
+        ),
+        input_schema=TOOL_SCHEMAS["list-domains"],
+    ),
+    "get-domain": ToolSpec(
+        "get-domain", _get_domain, needs_anchor=False,
+        description=(
+            "已知领域 uid，查看该领域的能力清单与跨领域调用。"
+            "领域 uid 来自 list-domains 或检索候选；它不是类 uid，不能用于类级工具。"
+            "需要某个能力的成员与调用细节时改用 get-capability。"
+        ),
+        input_schema=TOOL_SCHEMAS["get-domain"],
+    ),
+    "list-capabilities": ToolSpec(
+        "list-capabilities", _list_capabilities, needs_anchor=False,
+        description=(
+            "按需列出能力清单，可按领域过滤；超出 limit 时 truncated=true，"
+            "回答要说明“以上不是全部”。"
+            "语义检索不可用、或用户要求穷举能力时用它；"
+            "已经知道能力 uid、要看详情时改用 get-capability。"
+        ),
+        input_schema=TOOL_SCHEMAS["list-capabilities"],
+    ),
+    "get-capability": ToolSpec(
+        "get-capability", _get_capability, needs_anchor=False,
+        description=(
+            "已知能力 uid，查看能力的入口、成员类、成员间调用与跨领域调用。"
+            "能力 uid 来自 get-domain / list-capabilities / 检索候选；"
+            "它不是类 uid。要看具体源码实现时再调 method-body。"
+        ),
+        input_schema=TOOL_SCHEMAS["get-capability"],
     ),
 }
 

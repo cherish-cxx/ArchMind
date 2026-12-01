@@ -89,6 +89,10 @@ class FakeJava:
         raises: Exception | None = None,
         method_body_envelope: ToolEnvelope | None = None,
         brief_envelope: ToolEnvelope | None = None,
+        domains_envelope: ToolEnvelope | None = None,
+        domain_detail_envelope: ToolEnvelope | None = None,
+        capabilities_envelope: ToolEnvelope | None = None,
+        capability_detail_envelope: ToolEnvelope | None = None,
     ) -> None:
         self._envelope = envelope if envelope is not None else ok_overview()
         self._raises = raises
@@ -99,6 +103,11 @@ class FakeJava:
         self._brief_envelope = (
             brief_envelope if brief_envelope is not None else ok_brief()
         )
+        #: R9 领域/能力四个工具各自独立的信封 —— data 类型互不兼容。
+        self._domains_envelope = domains_envelope
+        self._domain_detail_envelope = domain_detail_envelope
+        self._capabilities_envelope = capabilities_envelope
+        self._capability_detail_envelope = capability_detail_envelope
         self.calls: list[tuple[str, int, str | None]] = []
         #: 每次调用的关键字参数。用来验「slots 的 direction/depth 真的传下去了」——
         #: 这正是 P2 契约测试里「参数静默降级」那个坑的翻版，值得在 P3 也盯一次。
@@ -139,6 +148,34 @@ class FakeJava:
     ) -> ToolEnvelope:
         return await self._record("project-brief", project_id, env=self._brief_envelope,
                                   target=target)
+
+    # ── R9：领域/能力四个工具 ─────────────────────────────────────────────
+
+    async def list_domains(self, project_id: int) -> ToolEnvelope:
+        return await self._record(
+            "list-domains", project_id, env=self._domains_envelope
+        )
+
+    async def get_domain(self, project_id: int, area_uid: str) -> ToolEnvelope:
+        return await self._record(
+            "get-domain", project_id, area_uid, env=self._domain_detail_envelope
+        )
+
+    async def list_capabilities(
+        self, project_id: int, area_uid: str | None = None, limit: int = 40
+    ) -> ToolEnvelope:
+        return await self._record(
+            "list-capabilities", project_id, area_uid,
+            env=self._capabilities_envelope, limit=limit,
+        )
+
+    async def get_capability(
+        self, project_id: int, capability_uid: str
+    ) -> ToolEnvelope:
+        return await self._record(
+            "get-capability", project_id, capability_uid,
+            env=self._capability_detail_envelope,
+        )
 
 
 # ==================== 信封构造 ====================
@@ -253,6 +290,108 @@ def failed(note: str = "类不存在") -> ToolEnvelope:
 #: 锁定方法用的固定 uid —— method_uid 的格式是 `owner#signature`
 LOCKED_METHOD = f"{ORDER_SERVICE}#cleanToken(String)"
 LOCKED_CODE = "public void cleanToken(String token) { tokenCache.remove(token); }"
+
+
+def ok_domains() -> ToolEnvelope:
+    """领域列表信封：领域 uid 只用于导航，所以没有 evidence。"""
+    from app.models.domain import DomainSummary
+
+    return ToolEnvelope(
+        ok=True,
+        data=[
+            DomainSummary(
+                area_uid="order", name="订单", kind="business",
+                description="订单域", class_count=12, capability_count=3,
+            ),
+            DomainSummary(
+                area_uid="infrastructure", name="基础设施", kind="infrastructure",
+                description="公共设施", class_count=40, capability_count=0,
+            ),
+        ],
+        evidence=[],
+        truncated=False,
+        graph_rev=1,
+    )
+
+
+def ok_domain_detail() -> ToolEnvelope:
+    """领域详情信封：一个能力 + 一条跨领域调用。"""
+    from app.models.domain import AreaCall, CapabilitySummary, DomainDetail, DomainSummary
+
+    area = DomainSummary(
+        area_uid="order", name="订单", kind="business",
+        description="订单域", class_count=12, capability_count=1,
+    )
+    cap = CapabilitySummary(
+        capability_uid="POST /orders", name="POST /orders", description="下单",
+        area_uid="order", area_name="订单", entry_uid=f"{ORDER_CONTROLLER}#create()",
+        entry_class_uid=ORDER_CONTROLLER, entry_kind="HTTP", member_count=2,
+    )
+    return ToolEnvelope(
+        ok=True,
+        data=DomainDetail(
+            area=area,
+            capabilities=[cap],
+            area_calls=[AreaCall(
+                to_area_uid="pay", to_area_name="支付", count=2,
+                from_class_uids=[ORDER_SERVICE],
+            )],
+        ),
+        evidence=[],
+        truncated=False,
+        graph_rev=1,
+    )
+
+
+def ok_capabilities() -> ToolEnvelope:
+    """能力平铺清单信封。"""
+    from app.models.domain import CapabilitySummary
+
+    return ToolEnvelope(
+        ok=True,
+        data=[CapabilitySummary(
+            capability_uid="POST /orders", name="POST /orders", description="下单",
+            area_uid="order", area_name="订单",
+            entry_uid=f"{ORDER_CONTROLLER}#create()", entry_class_uid=ORDER_CONTROLLER,
+            entry_kind="HTTP", member_count=2,
+        )],
+        evidence=[],
+        truncated=False,
+        graph_rev=1,
+    )
+
+
+def ok_capability_detail() -> ToolEnvelope:
+    """能力详情信封：入口类 + 成员边。"""
+    from app.models.capability import CapabilityMember
+    from app.models.domain import (
+        CapabilityDetail,
+        CapabilityEdge,
+        CapabilitySummary,
+    )
+
+    cap = CapabilitySummary(
+        capability_uid="SCHEDULED a.Job#run()", name="SCHEDULED a.Job#run()",
+        description="定时任务", area_uid="order", area_name="订单",
+        entry_uid="a.Job#run()", entry_class_uid="a.Job",
+        entry_kind="SCHEDULED", member_count=2,
+    )
+    return ToolEnvelope(
+        ok=True,
+        data=CapabilityDetail(
+            capability=cap,
+            members=[
+                CapabilityMember(uid="a.Job", name="Job", role="entry", depth=0),
+                CapabilityMember(uid="a.Service", name="Service",
+                                 role="business", depth=1),
+            ],
+            edges=[CapabilityEdge(from_uid="a.Job", to_uid="a.Service")],
+            area_calls=[],
+        ),
+        evidence=[],
+        truncated=False,
+        graph_rev=1,
+    )
 
 
 def ok_method_body(code: str = LOCKED_CODE) -> ToolEnvelope:

@@ -8,7 +8,10 @@ import json
 
 from app.tools.registry import TOOLS
 
-EXPECTED_TOOLS = {"overview", "classes", "class-relations", "call-chain", "method-body"}
+EXPECTED_TOOLS = {
+    "overview", "classes", "class-relations", "call-chain", "method-body",
+    "list-domains", "get-domain", "list-capabilities", "get-capability",
+}
 
 
 def test_tool_names_unchanged():
@@ -59,3 +62,27 @@ def test_numeric_bounds_match_java_contract():
     assert TOOLS["class-relations"].input_schema["properties"]["limit"]["maximum"] == 200
     assert TOOLS["call-chain"].input_schema["properties"]["maxNodes"]["maximum"] == 200
     assert TOOLS["method-body"].input_schema["properties"]["maxLines"]["maximum"] == 300
+
+
+def test_domain_tools_have_no_anchor_and_required_args():
+    assert "required" not in TOOLS["list-domains"].input_schema
+    assert TOOLS["get-domain"].input_schema["required"] == ["areaUid"]
+    assert TOOLS["get-capability"].input_schema["required"] == ["capabilityUid"]
+    assert "required" not in TOOLS["list-capabilities"].input_schema
+
+    for name in ("list-domains", "get-domain", "list-capabilities", "get-capability"):
+        assert TOOLS[name].needs_anchor is False, f"{name} 起点不是类 uid"
+
+
+def test_domain_tool_parameter_names_are_camel_case_and_defaults():
+    get_domain = TOOLS["get-domain"].input_schema["properties"]
+    assert set(get_domain) == {"areaUid"}
+
+    list_caps = TOOLS["list-capabilities"].input_schema["properties"]
+    assert set(list_caps) == {"areaUid", "limit"}
+    limit = list_caps["limit"]
+    assert limit["default"] == 40
+    assert (limit["minimum"], limit["maximum"]) == (1, 200)
+
+    assert set(TOOLS["get-capability"].input_schema["properties"]) == {"capabilityUid"}
+    assert TOOLS["list-domains"].input_schema["properties"] == {}

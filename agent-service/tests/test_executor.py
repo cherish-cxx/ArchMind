@@ -14,7 +14,11 @@ from app.tools.java_client import ToolTransportError
 from fakes import (
     ORDER_CONTROLLER,
     FakeJava,
+    ok_capabilities,
+    ok_capability_detail,
     ok_chain,
+    ok_domain_detail,
+    ok_domains,
     ok_overview,
 )
 
@@ -78,3 +82,46 @@ async def test_transport_error_propagates():
     java = FakeJava(ok_chain(), raises=ToolTransportError("down"))
     with pytest.raises(ToolTransportError):
         await execute_tool("call-chain", java, ctx(OWNER), {"uid": OWNER})
+
+
+# ── R9：领域/能力四工具 ────────────────────────────────────────────────────
+
+
+async def test_list_domains_executes_without_anchor():
+    """领域列表不是类级工具：没有 known_uids 也应能直接执行。"""
+    java = FakeJava(domains_envelope=ok_domains())
+    envelope = await execute_tool("list-domains", java, ctx())
+    assert envelope.ok
+    assert java.calls == [("list-domains", 1, None)]
+
+
+async def test_get_domain_passes_area_uid():
+    java = FakeJava(domain_detail_envelope=ok_domain_detail())
+    await execute_tool("get-domain", java, ctx(), {"areaUid": "order"})
+    assert java.calls == [("get-domain", 1, "order")]
+
+
+async def test_get_capability_passes_capability_uid_untouched():
+    """能力 uid 是不透明的：空格和 # 必须原样到达 Java，不能收敛/切分。"""
+    capability_uid = "SCHEDULED a.Job#run()"
+    java = FakeJava(capability_detail_envelope=ok_capability_detail())
+    await execute_tool(
+        "get-capability", java, ctx(), {"capabilityUid": capability_uid}
+    )
+    assert java.calls == [("get-capability", 1, capability_uid)]
+
+
+async def test_get_domain_missing_area_uid_fails_before_java():
+    java = FakeJava(domain_detail_envelope=ok_domain_detail())
+    with pytest.raises(ToolError) as ei:
+        await execute_tool("get-domain", java, ctx())
+    assert ei.value.reason == ErrorReason.INVALID_ARGUMENTS
+    assert ei.value.field == "areaUid"
+    assert java.call_count == 0
+
+
+async def test_list_capabilities_defaults_limit():
+    java = FakeJava(capabilities_envelope=ok_capabilities())
+    await execute_tool("list-capabilities", java, ctx())
+    assert java.calls == [("list-capabilities", 1, None)]
+    assert java.kwargs[0]["limit"] == 40

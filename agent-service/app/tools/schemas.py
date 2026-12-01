@@ -124,4 +124,54 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "anyOf": [{"required": ["uid"]}, {"required": ["methodUid"]}],
         "additionalProperties": False,
     },
+    # ── R9：领域/能力两级下钻 ─────────────────────────────────────────────
+    # `areaUid` / `capabilityUid` 不是类 uid；能力 uid 是不透明字符串
+    # （可能含空格、`/`、`#`），执行层只透传，不 trim、不切分。
+    "list-domains": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+    "get-domain": {
+        "type": "object",
+        "properties": {
+            "areaUid": {
+                "type": "string",
+                "description": "领域 uid，从 list-domains 或检索候选获得。不是类 uid。",
+            },
+        },
+        "required": ["areaUid"],
+        "additionalProperties": False,
+    },
+    "list-capabilities": {
+        "type": "object",
+        "properties": {
+            "areaUid": {
+                "type": "string",
+                "description": "可选。只列该领域的能力；不传则列全项目。",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200,
+                "default": 40,
+                "description": "返回能力数量上限，超出用 truncated 标记。",
+            },
+        },
+        "additionalProperties": False,
+    },
+    "get-capability": {
+        "type": "object",
+        "properties": {
+            "capabilityUid": {
+                "type": "string",
+                "description": (
+                    "能力 uid（不是类 uid），从 get-domain / list-capabilities / "
+                    "检索候选获得。可能含空格与 #，原样传入即可。"
+                ),
+            },
+        },
+        "required": ["capabilityUid"],
+        "additionalProperties": False,
+    },
 }
