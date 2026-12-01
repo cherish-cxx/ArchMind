@@ -3,9 +3,13 @@ package com.example.archmind.service.impl;
 import com.example.archmind.common.exception.BusinessException;
 import com.example.archmind.dto.response.AreaCallDto;
 import com.example.archmind.dto.response.AreaDto;
+import com.example.archmind.dto.response.CapabilityDetailDto;
 import com.example.archmind.dto.response.CapabilityDetailResponse;
 import com.example.archmind.dto.response.CapabilityDto;
+import com.example.archmind.dto.response.CapabilitySummaryDto;
+import com.example.archmind.dto.response.DomainDetailDto;
 import com.example.archmind.dto.response.DomainMapResponse;
+import com.example.archmind.dto.response.DomainSummaryDto;
 import com.example.archmind.dto.response.EdgeDto;
 import com.example.archmind.dto.response.MemberDto;
 import com.example.archmind.service.domain.DomainQueryService;
@@ -18,8 +22,10 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 读 DOMAIN 阶段落图的领域与能力。查询只负责跑 Cypher 并取 {@code record.asMap()}；
@@ -80,6 +86,64 @@ public class DomainQueryServiceImpl implements DomainQueryService {
                    coalesce(e.fromClassUids, []) AS fromClassUids
             """;
 
+    /** 全部领域摘要；OPTIONAL MATCH 保证没有能力的领域也返回一行（capabilityCount 为 0）。 */
+    private static final String DOMAIN_SUMMARY = """
+            MATCH (a:BusinessArea {projectId:$pid})
+            OPTIONAL MATCH (ac:Class {projectId:$pid})-[:BELONGS_TO]->(a)
+            WITH a, count(DISTINCT ac) AS classCount
+            OPTIONAL MATCH (cap:Capability {projectId:$pid})-[:IN_AREA]->(a)
+            RETURN a.uid AS areaUid, a.name AS areaName, a.kind AS kind, a.description AS description,
+                   classCount, count(DISTINCT cap) AS capabilityCount
+            ORDER BY areaUid
+            """;
+
+    /**
+     * 单领域详情：能力行为可空行，没有能力的领域仍返回一行（capUid 为 null）。
+     * count(DISTINCT c) 防止 e 的笛卡尔放大把成员数算多。
+     */
+    private static final String DOMAIN_DETAIL = """
+            MATCH (a:BusinessArea {projectId:$pid, uid:$areaUid})
+            OPTIONAL MATCH (ac:Class {projectId:$pid})-[:BELONGS_TO]->(a)
+            WITH a, count(DISTINCT ac) AS classCount
+            OPTIONAL MATCH (cap:Capability {projectId:$pid})-[:IN_AREA]->(a)
+            OPTIONAL MATCH (c:Class {projectId:$pid})-[:PART_OF_CAPABILITY]->(cap)
+            OPTIONAL MATCH (e:Endpoint {projectId:$pid}) WHERE e.uid = cap.uid
+            RETURN a.uid AS areaUid, a.name AS areaName, a.kind AS kind, a.description AS description,
+                   classCount, cap.uid AS capUid, cap.name AS capName, cap.description AS capDescription,
+                   cap.entryUid AS entryUid, head(collect(DISTINCT e.kind)) AS entryKind,
+                   count(DISTINCT c) AS memberCount
+            ORDER BY capUid
+            """;
+
+    /** 领域出去的全部跨领域调用：不经过能力，直接取领域的 AREA_CALLS。 */
+    private static final String DOMAIN_AREA_CALLS = """
+            MATCH (a:BusinessArea {projectId:$pid, uid:$areaUid})-[e:AREA_CALLS]->(to:BusinessArea {projectId:$pid})
+            RETURN to.uid AS toAreaUid, to.name AS toAreaName, e.count AS count,
+                   coalesce(e.fromClassUids, []) AS fromClassUids
+            """;
+
+    /** 能力平铺清单。areaUid 为 null 表示全项目；LIMIT 由调用方多取一条判断截断。 */
+    private static final String CAPABILITY_LIST = """
+            MATCH (cap:Capability {projectId:$pid})-[:IN_AREA]->(a:BusinessArea {projectId:$pid})
+            WHERE $areaUid IS NULL OR a.uid = $areaUid
+            OPTIONAL MATCH (c:Class {projectId:$pid})-[:PART_OF_CAPABILITY]->(cap)
+            OPTIONAL MATCH (e:Endpoint {projectId:$pid}) WHERE e.uid = cap.uid
+            RETURN cap.uid AS capUid, cap.name AS capName, cap.description AS capDescription,
+                   a.uid AS areaUid, a.name AS areaName, cap.entryUid AS entryUid,
+                   head(collect(DISTINCT e.kind)) AS entryKind, count(DISTINCT c) AS memberCount
+            ORDER BY areaUid, capUid
+            LIMIT $limit
+            """;
+
+    /** 能力详情摘要；成员/边/跨领域调用复用 CAPABILITY_MEMBERS / CAPABILITY_EDGES / AREA_CALLS。 */
+    private static final String CAPABILITY_DETAIL = """
+            MATCH (cap:Capability {projectId:$pid, uid:$capUid})-[:IN_AREA]->(a:BusinessArea {projectId:$pid})
+            OPTIONAL MATCH (e:Endpoint {projectId:$pid}) WHERE e.uid = cap.uid
+            RETURN cap.uid AS capUid, cap.name AS capName, cap.description AS capDescription,
+                   a.uid AS areaUid, a.name AS areaName, cap.entryUid AS entryUid,
+                   head(collect(DISTINCT e.kind)) AS entryKind
+            """;
+
     private final Driver driver;
 
     public DomainQueryServiceImpl(Driver driver) {
@@ -117,6 +181,169 @@ public class DomainQueryServiceImpl implements DomainQueryService {
                             .list(Record::asMap);
             return assembleDetail(capRows.get(0), memberRows, edgeRows, areaCallRows);
         }
+    }
+
+    @Override
+    public List<DomainSummaryDto> listDomains(Long projectId) {
+        try (Session session = driver.session()) {
+            List<Map<String, Object>> rows = session.run(DOMAIN_SUMMARY, Values.parameters("pid", projectId))
+                    .list(Record::asMap);
+            return assembleDomainSummaries(rows);
+        }
+    }
+
+    @Override
+    public DomainDetailDto domainDetail(Long projectId, String areaUid) {
+        try (Session session = driver.session()) {
+            List<Map<String, Object>> rows = session.run(DOMAIN_DETAIL,
+                            Values.parameters("pid", projectId, "areaUid", areaUid))
+                    .list(Record::asMap);
+            if (rows.isEmpty()) {
+                throw new BusinessException("领域不存在: " + areaUid);
+            }
+            List<Map<String, Object>> areaCallRows = session.run(DOMAIN_AREA_CALLS,
+                            Values.parameters("pid", projectId, "areaUid", areaUid))
+                    .list(Record::asMap);
+            return assembleDomainDetail(rows, areaCallRows);
+        }
+    }
+
+    @Override
+    public List<CapabilitySummaryDto> listCapabilities(Long projectId, String areaUid, int limit) {
+        int size = Math.max(1, Math.min(limit, 201));
+        try (Session session = driver.session()) {
+            List<Map<String, Object>> rows = session.run(CAPABILITY_LIST,
+                            Values.parameters("pid", projectId, "areaUid", areaUid, "limit", size))
+                    .list(Record::asMap);
+            return assembleCapabilitySummaries(rows);
+        }
+    }
+
+    @Override
+    public CapabilityDetailDto capabilityDetail(Long projectId, String capabilityUid) {
+        try (Session session = driver.session()) {
+            List<Map<String, Object>> capRows = session.run(CAPABILITY_DETAIL,
+                            Values.parameters("pid", projectId, "capUid", capabilityUid))
+                    .list(Record::asMap);
+            if (capRows.isEmpty()) {
+                throw new BusinessException("能力不存在: " + capabilityUid);
+            }
+            List<Map<String, Object>> memberRows = session.run(CAPABILITY_MEMBERS,
+                            Values.parameters("pid", projectId, "uid", capabilityUid))
+                    .list(Record::asMap);
+            List<Map<String, Object>> edgeRows = session.run(CAPABILITY_EDGES,
+                            Values.parameters("pid", projectId, "uid", capabilityUid))
+                    .list(Record::asMap);
+            List<Map<String, Object>> areaCallRows = session.run(AREA_CALLS,
+                            Values.parameters("pid", projectId, "uid", capabilityUid))
+                    .list(Record::asMap);
+            return assembleCapabilityDetail(capRows.get(0), memberRows, edgeRows, areaCallRows);
+        }
+    }
+
+    /** 领域摘要按 areaUid 升序；没有能力的领域也保留（capabilityCount 为 0）。 */
+    static List<DomainSummaryDto> assembleDomainSummaries(List<Map<String, Object>> rows) {
+        List<DomainSummaryDto> summaries = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            summaries.add(new DomainSummaryDto(asString(row.get("areaUid")), asString(row.get("areaName")),
+                    asString(row.get("kind")), asString(row.get("description")),
+                    asInt(row.get("classCount")), asInt(row.get("capabilityCount"))));
+        }
+        summaries.sort(Comparator.comparing(DomainSummaryDto::areaUid));
+        return List.copyOf(summaries);
+    }
+
+    /** 领域详情：保留没有能力的领域一行；能力行去重后按 areaUid、capabilityUid 排序。 */
+    static DomainDetailDto assembleDomainDetail(List<Map<String, Object>> rows,
+                                                List<Map<String, Object>> areaCallRows) {
+        Map<String, Object> first = rows.get(0);
+        List<Map<String, Object>> capRows = new ArrayList<>();
+        Set<String> capUids = new LinkedHashSet<>();
+        for (Map<String, Object> row : rows) {
+            String capUid = asString(row.get("capUid"));
+            if (capUid != null && capUids.add(capUid)) {
+                capRows.add(row);
+            }
+        }
+        DomainSummaryDto area = new DomainSummaryDto(asString(first.get("areaUid")),
+                asString(first.get("areaName")), asString(first.get("kind")),
+                asString(first.get("description")), asInt(first.get("classCount")), capUids.size());
+        return new DomainDetailDto(area, assembleCapabilitySummaries(capRows),
+                assembleAreaCalls(areaCallRows));
+    }
+
+    /** 能力摘要按 areaUid、再按 capabilityUid 升序。 */
+    static List<CapabilitySummaryDto> assembleCapabilitySummaries(List<Map<String, Object>> rows) {
+        List<CapabilitySummaryDto> capabilities = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            capabilities.add(capabilitySummary(row));
+        }
+        capabilities.sort(Comparator.comparing(CapabilitySummaryDto::areaUid,
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(CapabilitySummaryDto::capabilityUid));
+        return List.copyOf(capabilities);
+    }
+
+    /** 能力详情：成员按 depth、再按 uid 排序；边按两端 uid 排序；跨领域调用按目标领域 uid 排序。 */
+    static CapabilityDetailDto assembleCapabilityDetail(Map<String, Object> capRow,
+                                                        List<Map<String, Object>> memberRows,
+                                                        List<Map<String, Object>> edgeRows,
+                                                        List<Map<String, Object>> areaCallRows) {
+        List<MemberDto> members = new ArrayList<>();
+        for (Map<String, Object> row : memberRows) {
+            members.add(new MemberDto(asString(row.get("uid")), asString(row.get("name")),
+                    asInt(row.get("depth")), asString(row.get("role"))));
+        }
+        members.sort(Comparator.comparingInt(MemberDto::depth).thenComparing(MemberDto::uid));
+
+        List<EdgeDto> edges = new ArrayList<>();
+        for (Map<String, Object> row : edgeRows) {
+            String from = asString(row.get("fromUid"));
+            String to = asString(row.get("toUid"));
+            if (from != null && to != null) {
+                edges.add(new EdgeDto(from, to));
+            }
+        }
+        edges.sort(Comparator.comparing(EdgeDto::fromUid).thenComparing(EdgeDto::toUid));
+
+        String entryUid = asString(capRow.get("entryUid"));
+        CapabilitySummaryDto capability = new CapabilitySummaryDto(asString(capRow.get("capUid")),
+                orDefault(capRow.get("capName"), asString(capRow.get("capUid"))),
+                asString(capRow.get("capDescription")), asString(capRow.get("areaUid")),
+                asString(capRow.get("areaName")), entryUid, entryClassUid(entryUid),
+                asString(capRow.get("entryKind")), members.size());
+        return new CapabilityDetailDto(capability, List.copyOf(members), List.copyOf(edges),
+                assembleAreaCalls(areaCallRows));
+    }
+
+    /** 从一行能力查询产出一条摘要；memberCount 直接读行内计数。 */
+    private static CapabilitySummaryDto capabilitySummary(Map<String, Object> row) {
+        String entryUid = asString(row.get("entryUid"));
+        return new CapabilitySummaryDto(asString(row.get("capUid")),
+                orDefault(row.get("capName"), asString(row.get("capUid"))),
+                asString(row.get("capDescription")), asString(row.get("areaUid")),
+                asString(row.get("areaName")), entryUid, entryClassUid(entryUid),
+                asString(row.get("entryKind")), asInt(row.get("memberCount")));
+    }
+
+    /** 跨领域调用行 → DTO，按目标领域 uid 排序。 */
+    private static List<AreaCallDto> assembleAreaCalls(List<Map<String, Object>> rows) {
+        List<AreaCallDto> areaCalls = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            areaCalls.add(new AreaCallDto(asString(row.get("toAreaUid")), asString(row.get("toAreaName")),
+                    asInt(row.get("count")), asStringList(row.get("fromClassUids"))));
+        }
+        areaCalls.sort(Comparator.comparing(AreaCallDto::toAreaUid));
+        return List.copyOf(areaCalls);
+    }
+
+    /** entryUid 为空时返回 null，否则取第一个 '#' 左边；没有 '#' 时原样返回。 */
+    private static String entryClassUid(String entryUid) {
+        if (entryUid == null || entryUid.isEmpty()) {
+            return null;
+        }
+        int index = entryUid.indexOf('#');
+        return index < 0 ? entryUid : entryUid.substring(0, index);
     }
 
     /** 按 areaUid 分组；capUid 为空的行只产出区域，不产出能力。 */
