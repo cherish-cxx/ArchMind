@@ -2,6 +2,7 @@ package com.example.archmind.service.domain;
 
 import com.example.archmind.dto.response.CapabilityDetailResponse;
 import com.example.archmind.dto.response.CapabilityDetailDto;
+import com.example.archmind.dto.response.CapabilityMemberLinkDto;
 import com.example.archmind.dto.response.CapabilitySummaryDto;
 import com.example.archmind.dto.response.DomainDetailDto;
 import com.example.archmind.dto.response.DomainMapResponse;
@@ -34,4 +35,7 @@ public interface DomainQueryService {
 
     /** 单个能力详情：能力摘要 + 成员 + 成员边 + 跨领域调用；能力不存在时抛 BusinessException。 */
     CapabilityDetailDto capabilityDetail(Long projectId, String capabilityUid);
+
+    /** 全部「类 → 领域/能力」成员链接，按 classUid、depth、capabilityUid 升序。 */
+    List<CapabilityMemberLinkDto> listCapabilityMemberLinks(Long projectId);
 }

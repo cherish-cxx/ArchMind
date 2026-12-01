@@ -1,6 +1,7 @@
 package com.example.archmind.service.impl;
 
 import com.example.archmind.common.exception.BusinessException;
+import com.example.archmind.dto.response.CapabilityMemberLinkDto;
 import com.example.archmind.dto.response.DomainSummaryDto;
 import com.example.archmind.dto.response.MemberDto;
 import org.junit.jupiter.api.Test;
@@ -131,6 +132,22 @@ class DomainQueryServiceImplTest {
         assertEquals(List.of("a.Job", "a.Service"),
                      detail.members().stream().map(MemberDto::uid).toList());
         assertEquals("pay", detail.areaCalls().get(0).toAreaUid());
+    }
+
+    @Test
+    void assembleCapabilityMemberLinksSortsByClassDepthAndCapability() {
+        List<Map<String, Object>> rows = List.of(
+            Map.of("classUid", "a.S", "areaUid", "order", "areaName", "订单",
+                   "capabilityUid", "POST /orders", "capabilityName", "POST /orders", "depth", 2L),
+            Map.of("classUid", "a.S", "areaUid", "pay", "areaName", "支付",
+                   "capabilityUid", "POST /pay", "capabilityName", "POST /pay", "depth", 1L),
+            Map.of("classUid", "a.C", "areaUid", "order", "areaName", "订单",
+                   "capabilityUid", "POST /orders", "capabilityName", "POST /orders", "depth", 0L));
+        var links = DomainQueryServiceImpl.assembleCapabilityMemberLinks(rows);
+        assertEquals(List.of("a.C", "a.S", "a.S"),
+                     links.stream().map(CapabilityMemberLinkDto::classUid).toList());
+        assertEquals("POST /pay", links.get(1).capabilityUid());
+        assertEquals(1, links.get(1).depth());
     }
 
     @Test

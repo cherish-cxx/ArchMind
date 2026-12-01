@@ -6,6 +6,7 @@ import com.example.archmind.dto.response.AreaDto;
 import com.example.archmind.dto.response.CapabilityDetailDto;
 import com.example.archmind.dto.response.CapabilityDetailResponse;
 import com.example.archmind.dto.response.CapabilityDto;
+import com.example.archmind.dto.response.CapabilityMemberLinkDto;
 import com.example.archmind.dto.response.CapabilitySummaryDto;
 import com.example.archmind.dto.response.DomainDetailDto;
 import com.example.archmind.dto.response.DomainMapResponse;
@@ -153,6 +154,14 @@ public class DomainQueryServiceImpl implements DomainQueryService {
                    head(collect(DISTINCT e.kind)) AS entryKind
             """;
 
+    /** 全部「类 → 领域/能力」成员链接，供前端按 classUid 建反查索引。 */
+    private static final String CAPABILITY_MEMBER_LINKS = """
+            MATCH (c:Class {projectId:$pid})-[p:PART_OF_CAPABILITY]->(cap:Capability {projectId:$pid})-[:IN_AREA]->(a:BusinessArea {projectId:$pid})
+            RETURN c.uid AS classUid, a.uid AS areaUid, a.name AS areaName,
+                   cap.uid AS capabilityUid, cap.name AS capabilityName, p.depth AS depth
+            ORDER BY classUid, depth, capabilityUid
+            """;
+
     private final Driver driver;
 
     public DomainQueryServiceImpl(Driver driver) {
@@ -266,6 +275,33 @@ public class DomainQueryServiceImpl implements DomainQueryService {
                     .list(Record::asMap);
             return assembleCapabilityDetail(capRows.get(0), memberRows, edgeRows, areaCallRows);
         }
+    }
+
+    @Override
+    public List<CapabilityMemberLinkDto> listCapabilityMemberLinks(Long projectId) {
+        try (Session session = driver.session()) {
+            List<Map<String, Object>> rows = session.run(CAPABILITY_MEMBER_LINKS,
+                            Values.parameters("pid", projectId))
+                    .list(Record::asMap);
+            return assembleCapabilityMemberLinks(rows);
+        }
+    }
+
+    /** 行 → 成员链接，按 classUid、depth、capabilityUid 升序（Cypher 已排，这里防驱动顺序变化）。 */
+    static List<CapabilityMemberLinkDto> assembleCapabilityMemberLinks(List<Map<String, Object>> rows) {
+        List<CapabilityMemberLinkDto> links = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            links.add(new CapabilityMemberLinkDto(asString(row.get("classUid")),
+                    asString(row.get("areaUid")), asString(row.get("areaName")),
+                    asString(row.get("capabilityUid")), asString(row.get("capabilityName")),
+                    asInt(row.get("depth"))));
+        }
+        links.sort(Comparator.comparing(CapabilityMemberLinkDto::classUid,
+                        Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparingInt(CapabilityMemberLinkDto::depth)
+                .thenComparing(CapabilityMemberLinkDto::capabilityUid,
+                        Comparator.nullsFirst(Comparator.naturalOrder())));
+        return List.copyOf(links);
     }
 
     /** 领域摘要按 areaUid 升序；没有能力的领域也保留（capabilityCount 为 0）。 */
