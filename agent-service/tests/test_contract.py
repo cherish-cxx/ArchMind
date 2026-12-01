@@ -266,3 +266,47 @@ def test_6_hallucinated_citation_and_uicmd_are_filtered(
     targets = [c["target"]["uid"] for c in body["uiCommands"] if c.get("target")]
     assert targets, "call-chain 应该产出 SHOW_PATH"
     assert set(targets) <= cited, f"UICommand 指向了没被引用的节点：{set(targets) - cited}"
+
+
+# ==================== R9 测试 11-12：真实 Java 的领域/能力链路 ====================
+# MockTransport 只能证明请求形状；这两条打真 Java，钉住 Cypher 真的在有图项目上
+# 返回领域与能力。Java 不可达时由 `client` fixture 自动 skip。
+
+
+async def test_11_domains_envelope(client, project_id):
+    """`list-domains` 在真实项目上返回 ok + 非空领域列表，且 graphRev 合法。
+
+    source: Task 1 `listDomains` / Task 2 `/internal/tools/domains`。
+    只验证信封与领域摘要的最小形状：uid 必须非空（它是两级下钻的导航键）。
+    """
+    env = await client.list_domains(project_id)
+
+    assert env.ok, f"list-domains 没跑通：{env.note}"
+    assert env.data, "领域列表不应为空 —— 有图项目至少有一个 BusinessArea"
+    assert env.graph_rev >= 0, f"graphRev 形状漂移：{env.graph_rev}"
+    for domain in env.data:
+        assert domain.area_uid, f"领域 {domain.name!r} 的 areaUid 为空"
+
+
+async def test_12_domain_capability_roundtrip(client, project_id):
+    """领域 → 能力 → 能力详情三级链路在真实图上走得通。
+
+    测试项目可能没有业务领域（全基础设施），那种情况下 skip 而不是失败 ——
+    缺前置数据不是契约漂移。领域 uid / 能力 uid 全部从返回数据推导，不硬编码。
+    """
+    domains = (await client.list_domains(project_id)).data or []
+    business = next((d for d in domains if d.capability_count > 0), None)
+    if business is None:
+        pytest.skip("该项目没有带能力的业务领域")
+
+    detail = await client.get_domain(project_id, business.area_uid)
+    assert detail.ok, f"get-domain 没跑通：{detail.note}"
+    assert detail.data is not None
+    assert detail.data.capabilities, f"领域 {business.area_uid} 声称有能力却返回空清单"
+
+    cap = detail.data.capabilities[0]
+    cap_detail = await client.get_capability(project_id, cap.capability_uid)
+    assert cap_detail.ok, f"get-capability 没跑通：{cap_detail.note}"
+    assert cap_detail.data is not None
+    assert cap_detail.data.members, f"能力 {cap.capability_uid} 的成员类为空"
+    assert cap_detail.evidence, "能力详情至少应有入口类/成员类 evidence"
