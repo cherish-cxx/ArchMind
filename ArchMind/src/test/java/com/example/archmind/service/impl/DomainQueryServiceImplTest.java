@@ -1,14 +1,26 @@
 package com.example.archmind.service.impl;
 
+import com.example.archmind.common.exception.BusinessException;
 import com.example.archmind.dto.response.DomainSummaryDto;
 import com.example.archmind.dto.response.MemberDto;
 import org.junit.jupiter.api.Test;
+import org.neo4j.driver.Driver;
+import org.neo4j.driver.Record;
+import org.neo4j.driver.Result;
+import org.neo4j.driver.Session;
+import org.neo4j.driver.Value;
 
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * DomainQueryServiceImpl 纯函数单测：行 → DTO 的分组与排序，不连库。
@@ -119,5 +131,26 @@ class DomainQueryServiceImplTest {
         assertEquals(List.of("a.Job", "a.Service"),
                      detail.members().stream().map(MemberDto::uid).toList());
         assertEquals("pay", detail.areaCalls().get(0).toAreaUid());
+    }
+
+    @Test
+    void listCapabilitiesRejectsUnknownAreaBeforeListingCapabilities() {
+        Driver driver = mock(Driver.class);
+        Session session = mock(Session.class);
+        Result areaResult = mock(Result.class);
+        Record row = mock(Record.class);
+        when(driver.session()).thenReturn(session);
+        when(session.run(anyString(), any(Value.class))).thenReturn(areaResult);
+        when(areaResult.list()).thenReturn(List.of(row));
+        when(row.asMap()).thenReturn(Map.of("cnt", 0L));
+
+        DomainQueryServiceImpl service = new DomainQueryServiceImpl(driver);
+
+        BusinessException ex = assertThrows(BusinessException.class,
+                () -> service.listCapabilities(1L, "ghost", 40));
+        assertTrue(ex.getMessage().contains("领域不存在: ghost"));
+        // 领域不存在时只跑了存在性校验，没有继续查能力清单
+        verify(session).run(anyString(), any(Value.class));
+        verify(session).close();
     }
 }

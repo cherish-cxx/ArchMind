@@ -135,6 +135,15 @@ public class DomainQueryServiceImpl implements DomainQueryService {
             LIMIT $limit
             """;
 
+    /**
+     * 领域存在性校验：能力清单必须能区分「该领域没有能力」与「根本没有这个领域」，
+     * 未知 areaUid 要显式报错，不能拿空列表冒充。
+     */
+    private static final String AREA_EXISTS = """
+            MATCH (a:BusinessArea {projectId:$pid, uid:$areaUid})
+            RETURN count(a) AS cnt
+            """;
+
     /** 能力详情摘要；成员/边/跨领域调用复用 CAPABILITY_MEMBERS / CAPABILITY_EDGES / AREA_CALLS。 */
     private static final String CAPABILITY_DETAIL = """
             MATCH (cap:Capability {projectId:$pid, uid:$capUid})-[:IN_AREA]->(a:BusinessArea {projectId:$pid})
@@ -212,10 +221,28 @@ public class DomainQueryServiceImpl implements DomainQueryService {
     public List<CapabilitySummaryDto> listCapabilities(Long projectId, String areaUid, int limit) {
         int size = Math.max(1, Math.min(limit, 201));
         try (Session session = driver.session()) {
+            ensureAreaExists(session, projectId, areaUid);
             List<Map<String, Object>> rows = session.run(CAPABILITY_LIST,
                             Values.parameters("pid", projectId, "areaUid", areaUid, "limit", size))
                     .list(Record::asMap);
             return assembleCapabilitySummaries(rows);
+        }
+    }
+
+    /** 只在按领域过滤时校验；areaUid 为空表示全项目，无需校验。 */
+    private void ensureAreaExists(Session session, Long projectId, String areaUid) {
+        if (areaUid == null || areaUid.isBlank()) {
+            return;
+        }
+        List<Record> rows = session.run(AREA_EXISTS,
+                Values.parameters("pid", projectId, "areaUid", areaUid)).list();
+        long count = 0L;
+        if (!rows.isEmpty()) {
+            Object raw = rows.get(0).asMap().get("cnt");
+            count = raw instanceof Number number ? number.longValue() : 0L;
+        }
+        if (count == 0L) {
+            throw new BusinessException("领域不存在: " + areaUid);
         }
     }
 

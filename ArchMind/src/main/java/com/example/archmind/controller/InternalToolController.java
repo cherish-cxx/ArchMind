@@ -5,10 +5,14 @@ import com.example.archmind.common.util.CheckProjectUtil;
 import com.example.archmind.dto.request.InternalToolRequest;
 import com.example.archmind.dto.response.CallChainResponse;
 import com.example.archmind.dto.response.CapabilityCardPageResponse;
+import com.example.archmind.dto.response.CapabilityDetailDto;
+import com.example.archmind.dto.response.CapabilitySummaryDto;
 import com.example.archmind.dto.response.ClassCardPageResponse;
 import com.example.archmind.dto.response.ClassNodeDTO;
 import com.example.archmind.dto.response.ClassPageResponse;
 import com.example.archmind.dto.response.ClassRelationsResponse;
+import com.example.archmind.dto.response.DomainDetailDto;
+import com.example.archmind.dto.response.DomainSummaryDto;
 import com.example.archmind.dto.response.Evidence;
 import com.example.archmind.dto.response.MethodBodyResponse;
 import com.example.archmind.dto.response.ProjectOverviewResponse;
@@ -22,6 +26,8 @@ import com.example.archmind.service.ast.GraphRevService;
 import com.example.archmind.service.ast.MethodBodyService;
 import com.example.archmind.service.ast.RelationDirection;
 import com.example.archmind.service.domain.CapabilityCardQueryService;
+import com.example.archmind.service.domain.DomainEvidenceBuilder;
+import com.example.archmind.service.domain.DomainQueryService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -66,6 +72,7 @@ public class InternalToolController {
     private final GraphRevService graphRevService;
     private final CheckProjectUtil checkProjectUtil;
     private final CapabilityCardQueryService capabilityCardQueryService;
+    private final DomainQueryService domainQueryService;
 
     /** 这个项目是做什么的。数据源是 project_overview 表，不碰图 —— 未落图的项目也能答 */
     @PostMapping("/overview")
@@ -173,6 +180,91 @@ public class InternalToolController {
                     capabilityCardQueryService.listCapabilityCardsPage(projectId, afterUid, limit)), projectId);
         } catch (BusinessException e) {
             log.warn("capabilities/cards 返回失败 projectId={}: {}", projectId, e.getMessage());
+            return stamp(ToolEnvelope.failure(e.getMessage()), projectId);
+        }
+    }
+
+    /**
+     * 全部业务领域一句话清单。领域 uid 只用于导航、不可引用，所以**不发 evidence**。
+     */
+    @GetMapping("/domains")
+    public ToolEnvelope<List<DomainSummaryDto>> domains(@RequestParam Long projectId) {
+        try {
+            checkProjectUtil.checkProjectExists(projectId);
+            List<DomainSummaryDto> data = domainQueryService.listDomains(projectId);
+            return stamp(ToolEnvelope.success(data), projectId);
+        } catch (BusinessException e) {
+            log.warn("domains 工具返回失败 projectId={}: {}", projectId, e.getMessage());
+            return stamp(ToolEnvelope.failure(e.getMessage()), projectId);
+        }
+    }
+
+    /**
+     * 单个领域详情：领域摘要 + 能力清单 + 跨领域调用。
+     * evidence 只发能力入口类，领域 uid 永远不可引用。
+     */
+    @GetMapping("/domain")
+    public ToolEnvelope<DomainDetailDto> domain(@RequestParam Long projectId,
+                                                @RequestParam(required = false) String areaUid) {
+        try {
+            checkProjectUtil.checkProjectExists(projectId);
+            if (isBlank(areaUid)) {
+                return stamp(ToolEnvelope.failure("缺少参数 areaUid"), projectId);
+            }
+            DomainDetailDto data = domainQueryService.domainDetail(projectId, areaUid);
+            return stamp(ToolEnvelope.success(data,
+                    DomainEvidenceBuilder.forCapabilities(data.capabilities()), false), projectId);
+        } catch (BusinessException e) {
+            log.warn("domain 工具返回失败 projectId={}: {}", projectId, e.getMessage());
+            return stamp(ToolEnvelope.failure(e.getMessage()), projectId);
+        }
+    }
+
+    /**
+     * 能力平铺清单，可按领域过滤；超出 limit 时 truncated=true。
+     * 能力 uid 只用于导航，evidence 只发入口类。
+     */
+    @GetMapping("/capabilities")
+    public ToolEnvelope<List<CapabilitySummaryDto>> capabilities(
+            @RequestParam Long projectId,
+            @RequestParam(required = false) String areaUid,
+            @RequestParam(defaultValue = "40") int limit) {
+        try {
+            checkProjectUtil.checkProjectExists(projectId);
+            int capped = clampLimit(limit);
+            String filterArea = isBlank(areaUid) ? null : areaUid;
+            // 多取一条用于判断「是否还有更多」，省掉一次 count
+            List<CapabilitySummaryDto> rows =
+                    domainQueryService.listCapabilities(projectId, filterArea, capped + 1);
+            boolean truncated = rows.size() > capped;
+            List<CapabilitySummaryDto> data =
+                    truncated ? new ArrayList<>(rows.subList(0, capped)) : rows;
+            return stamp(ToolEnvelope.success(data,
+                    DomainEvidenceBuilder.forCapabilities(data), truncated), projectId);
+        } catch (BusinessException e) {
+            log.warn("capabilities 工具返回失败 projectId={}: {}", projectId, e.getMessage());
+            return stamp(ToolEnvelope.failure(e.getMessage()), projectId);
+        }
+    }
+
+    /**
+     * 单个能力详情：入口、成员类、成员间调用边、跨领域调用。
+     * capabilityUid 是不透明字符串，原样透传；evidence 只发成员类与成员边。
+     */
+    @GetMapping("/capability")
+    public ToolEnvelope<CapabilityDetailDto> capability(
+            @RequestParam Long projectId,
+            @RequestParam(required = false) String capabilityUid) {
+        try {
+            checkProjectUtil.checkProjectExists(projectId);
+            if (isBlank(capabilityUid)) {
+                return stamp(ToolEnvelope.failure("缺少参数 capabilityUid"), projectId);
+            }
+            CapabilityDetailDto data = domainQueryService.capabilityDetail(projectId, capabilityUid);
+            return stamp(ToolEnvelope.success(data,
+                    DomainEvidenceBuilder.forCapabilityDetail(data), false), projectId);
+        } catch (BusinessException e) {
+            log.warn("capability 工具返回失败 projectId={}: {}", projectId, e.getMessage());
             return stamp(ToolEnvelope.failure(e.getMessage()), projectId);
         }
     }
@@ -395,6 +487,11 @@ public class InternalToolController {
         if (raw instanceof Number n) {
             limit = n.intValue();
         }
+        return Math.max(1, Math.min(limit, MAX_LIMIT));
+    }
+
+    /** 数字版夹取：默认值由 {@code @RequestParam(defaultValue)} 给出，这里只守 1..MAX_LIMIT */
+    private int clampLimit(int limit) {
         return Math.max(1, Math.min(limit, MAX_LIMIT));
     }
 
