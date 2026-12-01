@@ -14,6 +14,12 @@ import json
 
 from app.core.memory import render_memories
 from app.models.context import AgentContext
+from app.models.domain import (
+    CapabilityDetail,
+    CapabilitySummary,
+    DomainDetail,
+    DomainSummary,
+)
 from app.models.memory import MemoryHit
 from app.models.retrieval import Candidate, CapabilityCandidate
 from app.models.tool import (
@@ -201,14 +207,130 @@ def _render_method_body(data: MethodBody) -> str:
     return "\n".join(lines)
 
 
+def _render_domains(domains: list[DomainSummary]) -> str:
+    """领域列表：一行一个领域，便于模型按名字/能力数挑目标。"""
+    lines = [
+        f"本项目共有 {len(domains)} 个领域"
+        "（括号里是 areaUid，不是类 uid：不能当查询起点，也不能写进引用）："
+    ]
+    for d in domains:
+        line = (
+            f"- {d.name}（`{d.area_uid}`）| {d.class_count} 个类"
+            f" | {d.capability_count} 个能力"
+        )
+        desc = (d.description or "").strip().replace("\n", " ")
+        if desc:
+            line += f" | {desc}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _capability_line(c: CapabilitySummary) -> str:
+    """一行能力摘要，供领域详情与能力列表共用。"""
+    entry = c.entry_class_uid or c.entry_uid or "未知"
+    line = (
+        f"{c.name}（`{c.capability_uid}`）| 入口类：`{entry}`"
+        f" | {c.member_count} 个类"
+    )
+    if c.entry_kind:
+        line += f" | 类型：{c.entry_kind}"
+    return line
+
+
+def _render_capability_list(caps: list[CapabilitySummary]) -> str:
+    lines = [
+        f"能力列表共 {len(caps)} 个"
+        "（能力 uid 不是类 uid：要细节请用 get-capability，不能拿它查类）："
+    ]
+    lines.extend(f"- {_capability_line(c)}" for c in caps)
+    return "\n".join(lines)
+
+
+def _render_area_calls(calls: list) -> list[str]:
+    """跨领域调用统一渲染。没有调用时也写一行 —— 免得模型把「没查」当「没有」。"""
+    lines = ["跨领域调用："]
+    if not calls:
+        lines.append("  没有跨领域调用。")
+        return lines
+    for ac in calls:
+        src = "、".join(f"`{u}`" for u in ac.from_class_uids) or "未知"
+        lines.append(
+            f"  - → {ac.to_area_name}（`{ac.to_area_uid}`）× {ac.count}，来源类：{src}"
+        )
+    return lines
+
+
+def _render_domain_detail(data: DomainDetail) -> str:
+    area = data.area
+    lines = [f"领域：{area.name}（`{area.area_uid}`）"]
+    meta = f"{area.class_count} 个类 | {area.capability_count} 个能力"
+    lines.append(meta)
+    desc = (area.description or "").strip().replace("\n", " ")
+    lines.append(f"领域职责：{desc}" if desc else "领域职责：（没有描述）")
+
+    if data.capabilities:
+        lines.append(f"能力清单（{len(data.capabilities)} 个）：")
+        lines.extend(f"  - {_capability_line(c)}" for c in data.capabilities)
+    else:
+        lines.append("该领域没有独立能力。")
+    lines.extend(_render_area_calls(data.area_calls))
+    return "\n".join(lines)
+
+
+def _render_capability_detail(data: CapabilityDetail) -> str:
+    cap = data.capability
+    lines = [
+        f"能力：{cap.name}（`{cap.capability_uid}`）"
+        f" | 领域：{cap.area_name}（`{cap.area_uid}`）"
+    ]
+    entry = cap.entry_class_uid or cap.entry_uid or "未知"
+    entry_line = f"入口类：`{entry}`"
+    if cap.entry_uid:
+        entry_line += f" | 入口方法：`{cap.entry_uid}`"
+    if cap.entry_kind:
+        entry_line += f" | 类型：{cap.entry_kind}"
+    lines.append(entry_line)
+    desc = (cap.description or "").strip().replace("\n", " ")
+    if desc:
+        lines.append(f"说明：{desc}")
+
+    if data.members:
+        lines.append(f"成员（{len(data.members)} 个，depth 越小越靠近入口）：")
+        for m in data.members:
+            lines.append(
+                f"  - depth={m.depth} `{m.uid}`（{m.role or '未知'}）"
+            )
+    else:
+        lines.append("没有解析到成员类。")
+
+    if data.edges:
+        lines.append(f"成员间调用边（{len(data.edges)} 条）：")
+        for e in data.edges:
+            lines.append(f"  - `{e.from_uid} → {e.to_uid}`")
+    else:
+        lines.append("成员之间没有解析到调用边。")
+
+    lines.extend(_render_area_calls(data.area_calls))
+    return "\n".join(lines)
+
+
 def _render_envelope(env: ToolEnvelope) -> str:
     """把工具数据渲染成 LLM 能读的一段文字。
 
-    CallChain / ProjectOverview 两个有专门渲染 —— 它们是 P2 就接线的两个工具，
-    措辞调过。其余三个走 `model_dump()` 的兜底渲染：能用、不好看，
-    等真有人用它们提问时再各自调措辞，现在写精了也是猜。
+    派发顺序：领域/能力详情 → 领域/能力清单 → 四个类级专用渲染 → JSON 兜底。
+    清单判断要求**非空且首元素类型匹配** —— 空列表（如 `classes` 无结果）
+    不能被当成领域/能力清单误渲染。
     """
     data = env.data
+    if isinstance(data, DomainDetail):
+        return _render_domain_detail(data)
+    if isinstance(data, CapabilityDetail):
+        return _render_capability_detail(data)
+    if isinstance(data, list) and data:
+        if isinstance(data[0], DomainSummary):
+            return _render_domains(data)
+        if isinstance(data[0], CapabilitySummary):
+            return _render_capability_list(data)
     if isinstance(data, CallChain):
         return _render_chain(data)
     if isinstance(data, ProjectOverview):
@@ -281,6 +403,10 @@ def agent_system(
 工作方式：
 - 一次只查一件事：先确定起点（`classes` 或用户已选中的类），再 `call-chain` 看流程，
   需要实现细节再 `method-body`。
+- 用户问「这个项目怎么用 / 有哪些业务 / 某业务在哪」时，先 `list-domains`，再 `get-domain`，
+  需要细节再 `get-capability`；不要直接猜类名。
+- `areaUid` 与 `capabilityUid` 不是类 uid，不能写进 citedUids，也不能传给需要类 uid 的工具。
+  可引用的是能力入口类 `entryClassUid` 与成员类 uid。
 - 工具结果里有断点（gap）时，你可以继续往下查，也可以如实说明「这里是边界」。
 - 证据够了就调 `answer`，不要为了显得勤快而重复查同一个东西。
 - 问题含糊、缺少起点，或者超出这个项目能回答的范围时，用 `clarify` 反问一句并结束 ——

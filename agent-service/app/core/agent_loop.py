@@ -972,14 +972,18 @@ def _seed_known(ctx: AgentContext, retrieval: Any) -> set[str]:
         known.add(owner_of(ctx.method_uid))
     for candidate in getattr(retrieval, "candidates", ()) or ():
         known.add(candidate.uid)
-    # 能力候选本身不是类 uid；能当起点的只有入口类。
+    # 能力候选本身不是类 uid；能当起点的是入口方法 uid 与入口类 uid。
+    # `owner_of` 取 `#` 左边，入口类才是类级工具要的那个字符串。
     for cap in getattr(retrieval, "capabilities", ()) or ():
+        if not cap.entry_uid:
+            continue
         known.add(cap.entry_uid)
+        known.add(owner_of(cap.entry_uid))
     return known
 
 
 #: 契约里所有表示实体的字段名。新增 DTO 时如果换了名字，这里要跟着加。
-_UID_FIELDS = frozenset({"qualifiedName", "uid", "from", "to", "owner"})
+_UID_FIELDS = frozenset({"qualifiedName", "uid", "from", "to", "owner", "entryClassUid"})
 
 #: 源码里的类名 token。`String` / `Integer` 这类也会命中，靠 roster 过滤掉。
 _SIMPLE_NAME = re.compile(r"\b[A-Z][A-Za-z0-9_]{2,}\b")
