@@ -71,6 +71,7 @@ def tool_messages(context: AgentContext) -> list[str]:
 def test_definitions_cover_data_tools_and_answer():
     names = [d["function"]["name"] for d in tool_definitions()]
     assert names == ["overview", "classes", "class-relations", "call-chain", "method-body",
+                     "list-domains", "get-domain", "list-capabilities", "get-capability",
                      "navigate", "clarify", "answer"]
     # 每个都带 description 与 parameters —— 少一个模型就不会用
     assert all(d["function"]["description"] for d in tool_definitions())
