@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.api.agent import get_context_store
 from app.config import INTERNAL_TOKEN_HEADER, settings
 from app.main import app
+from app.models.context import AgentContext, ChatMessage, MessageRole
 
 _PROJECT_ID = 1001
 _USER_ID = 2001
@@ -48,12 +49,29 @@ class FakeConversationStore:
                 created_at=datetime(2026, 11, 6, 10, 5, 0),
             ),
         ]
+        self.conversation_id = "c_a"
+        self.active_turn_nos = None          # None = 未回滚，全部可见（既有测试不用改）
 
     async def list_conversations(self, user_id, project_id=None, limit=50):
         return self.rows
 
+    async def rollback(self, user_id, project_id, conversation_id, target_turn_no):
+        # 假替身：线性历史里活跃线 = turn_no <= target 的轮次（真实现走 parent_turn_no 链）
+        self.active_turn_nos = {t.turn_no for t in self.turns if t.turn_no <= target_turn_no}
+        ctx = AgentContext(conversation_id=conversation_id, project_id=project_id, user_id=user_id)
+        ctx.budget.turns = max(t.turn_no for t in self.turns) + 1   # 真实现里是新 fork 的 turn_no
+        for t in self.turns:
+            if t.turn_no <= target_turn_no:
+                ctx.messages.append(ChatMessage(role=MessageRole.USER, content=t.question))
+                ctx.messages.append(ChatMessage(role=MessageRole.ASSISTANT, content=t.answer_message))
+        return ctx
+
     async def load_turns(self, user_id, project_id, conversation_id):
-        return self.turns if conversation_id == "c_a" else []
+        if conversation_id != "c_a":
+            return []
+        if self.active_turn_nos is None:
+            return self.turns
+        return [t for t in self.turns if t.turn_no in self.active_turn_nos]
 
 
 @pytest.fixture
@@ -113,3 +131,34 @@ def test_missing_conversation_reports_expired_not_empty(client):
     assert body["exists"] is False
     assert body["reason"] == "SESSION_GONE"
     assert body["messages"] == []
+
+
+def test_rollback_returns_forked_state(client, store):
+    store.turns = [                          # 3 轮历史
+        SimpleNamespace(question="q1", answer_message="a1", turn_no=1,
+                        headline=None, sections_json=[], citations_json=[], steps_json=[],
+                        intent=None, confidence=0.9, graph_rev=0, latency_ms=10, created_at=datetime(2026, 11, 6, 10, 0, 0)),
+        SimpleNamespace(question="q2", answer_message="a2", turn_no=2,
+                        headline=None, sections_json=[], citations_json=[], steps_json=[],
+                        intent=None, confidence=0.9, graph_rev=0, latency_ms=10, created_at=datetime(2026, 11, 6, 10, 1, 0)),
+        SimpleNamespace(question="q3", answer_message="a3", turn_no=3,
+                        headline=None, sections_json=[], citations_json=[], steps_json=[],
+                        intent=None, confidence=0.9, graph_rev=0, latency_ms=10, created_at=datetime(2026, 11, 6, 10, 2, 0)),
+    ]
+    # 依赖 FakeConversationStore 的 rollback 替身（见 Step 8）：线性历史里把活跃线截到 target 往前
+    body = client.post(
+        f"/internal/agent/conversations/{store.conversation_id}/rollback",
+        headers=_H,
+        json={"userId": _USER_ID, "projectId": _PROJECT_ID, "targetTurnNo": 1},
+    )
+    assert body.status_code == 200
+    assert body.json()["revertedTo"] == 1           # 端点回显目标轮
+
+    # 活跃线 = head 祖先链：回滚到第 1 轮后只剩第 1 轮；旧分支第 2/3 轮不进 /messages
+    turns = client.get(
+        "/internal/agent/conversations/c_a/messages",
+        headers=_H, params={"userId": _USER_ID, "projectId": _PROJECT_ID},
+    ).json()["messages"]
+    stories = [(t["role"], t["text"]) for t in turns if t["role"] == "agent"]
+    assert ("agent", "a1") in stories
+    assert ("agent", "a3") not in stories

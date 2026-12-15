@@ -66,6 +66,17 @@ class NavigateRequest(CamelModel):
     target: NodeRef | None = None   # 目前 BACK 用不到；留给 EXPAND
 
 
+class RollbackRequest(CamelModel):
+    """回滚到任意历史轮（LangGraph time travel fork）。
+
+    `conversation_id` 走路径参数，不进 body —— 与 `{userId, projectId, targetTurnNo}` 契约一致。
+    """
+
+    project_id: int
+    user_id: int
+    target_turn_no: int
+
+
 class ViewportReport(CamelModel):
 
     """前端上报屏幕状态（P4.2）。**真相在前端，后端只存不推断。**
