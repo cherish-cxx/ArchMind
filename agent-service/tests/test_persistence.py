@@ -17,7 +17,8 @@ from sqlalchemy import delete, select, text
 from app.models.context import AgentContext
 from app.store.db import Database
 from app.store.conversation_repo import ConversationRepo, RollbackError
-from app.store.orm import ContextSnapshot, Conversation
+from app.store.orm import ContextSnapshot, Conversation, Turn
+from fakes import FakeContextStore
 
 pytestmark = pytest.mark.asyncio
 
@@ -265,3 +266,53 @@ async def test_commit_on_legacy_conversation_without_snapshots_starts_input(repo
         )).scalar_one()
     assert row.parent_turn_no is None
     assert row.snapshot_source == "input"
+
+
+async def test_rollback_refreshes_redis(repo):
+    cid = f"c_test_{uuid.uuid4().hex[:8]}"
+    ctx = _ctx(cid)
+    for q in ["问题一", "问题二", "问题三"]:
+        ctx.begin_turn(q); ctx.append_answer(f"答: {q}"); ctx.finish_turn("OK", 1)
+        await repo.commit_turn(ctx, _USER_ID, _PROJECT_ID)
+
+    # Redis 层用假 ContextStore；塞一个 rollback 前的旧 ctx（第 1 轮末）模拟不同步
+    cs = FakeContextStore()
+    stale = await repo.load_snapshot(_USER_ID, _PROJECT_ID, cid, 1)
+    assert stale is not None                  # 第 1 轮快照存在
+    await cs.save(stale)
+    assert cs.peek(_PROJECT_ID, cid).budget.turns == 1   # Redis 此刻是旧 head
+
+    from app.store.conversation_store import ConversationStore
+    store = ConversationStore(context_store=cs, repo=repo)   # 参数名见 conversation_store.py:25
+    forked = await store.rollback(_USER_ID, _PROJECT_ID, cid, 1)
+    assert forked.budget.turns == 4           # 新 fork 行拿新 turn_no
+    got = await cs.load_or_none(_USER_ID, _PROJECT_ID, cid)
+    assert got is not None and got.budget.turns == 4   # Redis 已是 fork head，不再是 stale
+
+
+async def test_load_turns_follows_head_lineage(repo):
+    cid = f"c_test_{uuid.uuid4().hex[:8]}"
+    ctx = _ctx(cid)
+    for q in ["问题一", "问题二", "问题三"]:
+        ctx.begin_turn(q); ctx.append_answer(f"答: {q}"); ctx.finish_turn("OK", 1)
+        await repo.commit_turn(ctx, _USER_ID, _PROJECT_ID)
+
+    fork = await repo.rollback_to(_USER_ID, _PROJECT_ID, cid, 1)    # head=4, parent=1
+    fork.begin_turn("新分支问题"); fork.append_answer("新分支答"); fork.finish_turn("OK", 1)
+    await repo.commit_turn(fork, _USER_ID, _PROJECT_ID)            # turn 5, parent=4
+
+    turns = await repo.load_turns(_USER_ID, _PROJECT_ID, cid)
+    assert [t.turn_no for t in turns] == [1, 5]     # 活跃线：1 → fork 4 → 5
+
+    # 旧分支流水仍在库（没删、没改 status）
+    from sqlalchemy import select
+    async with repo._db.session() as s:
+        nos = (await s.execute(
+            select(Turn.turn_no).where(Turn.conversation_id == cid).order_by(Turn.turn_no)
+        )).scalars().all()
+    assert list(nos) == [1, 2, 3, 5]
+
+    # 旧分支还能继续用：从旧分支第 3 轮再 fork → head=6；活跃线变 1,2,3
+    await repo.rollback_to(_USER_ID, _PROJECT_ID, cid, 3)
+    turns = await repo.load_turns(_USER_ID, _PROJECT_ID, cid)
+    assert [t.turn_no for t in turns] == [1, 2, 3]

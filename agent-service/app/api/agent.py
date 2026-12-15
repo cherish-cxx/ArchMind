@@ -16,7 +16,7 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import INTERNAL_TOKEN_HEADER, settings
 from app.core.agent_loop import run_agent_turn
@@ -25,15 +25,17 @@ from app.core.llm import LLMClient
 from app.core.memory import MemoryService
 from app.core.navigation import navigate as apply_navigation
 from app.core.retriever import Retriever
-from app.models.context import AgentContext, Viewport
+from app.models.context import AgentContext, MessageRole, Viewport
 from app.models.protocol import (
     AskRequest,
     EvictRequest,
     NavigateOp,
     NavigateRequest,
+    RollbackRequest,
     ViewportReport,
 )
 from app.models.response import AgentResponse, Meta
+from app.store.conversation_repo import RollbackError
 from app.store.conversation_store import ConversationStore
 from app.tools.java_client import JavaClient
 
@@ -490,6 +492,44 @@ async def get_conversation_messages(
         "reason": None,
         "conversationId": conversation_id,
         "messages": messages,
+    }
+
+
+@router.post(
+    "/conversations/{conversation_id}/rollback",
+    dependencies=[Depends(require_internal_token)],
+)
+async def rollback_conversation(
+    conversation_id: str,
+    req: RollbackRequest,
+    store: ConversationStore = Depends(get_context_store),
+):
+    """回滚到任意历史轮（LangGraph time travel fork，零 LLM）。
+
+    `conversation_id` 直接取路径参数，body 只有 `userId/projectId/targetTurnNo`。
+    回滚后 Redis 热缓存由 `ConversationStore.rollback` 刷新到 fork head；
+    旧分支快照与流水原样保留。
+    """
+    try:
+        ctx = await store.rollback(
+            req.user_id, req.project_id, conversation_id, req.target_turn_no
+        )
+    except RollbackError as e:
+        code = {
+            "invalid_turn": "ROLLBACK_INVALID_TURN",
+            "unknown_turn": "ROLLBACK_UNKNOWN_TURN",
+            "is_current": "ROLLBACK_IS_CURRENT",
+        }.get(e.reason, "ROLLBACK_INVALID_TURN")
+        return JSONResponse(status_code=400, content={"error": code})
+
+    return {
+        "conversationId": conversation_id,
+        "turnCount": ctx.budget.turns,
+        "revertedTo": req.target_turn_no,
+        "messages": [
+            {"role": m.role.value, "text": m.content}
+            for m in ctx.messages if m.role is MessageRole.USER
+        ],
     }
 
 

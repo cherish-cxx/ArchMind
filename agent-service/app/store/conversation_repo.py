@@ -144,18 +144,40 @@ class ConversationRepo:
             rows = (await s.execute(stmt)).scalars().all()
         return list(rows)
 
+    async def _active_turn_nos(self, conversation_id: str) -> set[int]:
+        """当前活跃线 = 最新快照沿 parent_turn_no 回溯到根收集的 turn_no 集合。"""
+        async with self._db.session() as s:
+            rows = (await s.execute(
+                select(ContextSnapshot.turn_no, ContextSnapshot.parent_turn_no)
+                .where(ContextSnapshot.conversation_id == conversation_id)
+            )).all()
+        parent = {int(r[0]): (int(r[1]) if r[1] is not None else None) for r in rows}
+        cur = max(parent) if parent else None
+        active: set[int] = set()
+        while cur is not None and cur not in active and cur in parent:
+            active.add(cur)
+            cur = parent[cur]
+        return active
+
     async def load_turns(
         self, user_id: int, project_id: int, conversation_id: str
     ) -> list[Turn]:
-        """会话历史页用：按 turn_no 正序取回全部有效回合。"""
+        """会话历史页用：只返回当前 head 沿 parent_turn_no 回溯的祖先链上的轮次。
+
+        无快照时退化为原全量查询（旧会话迁移后还没新快照的极端情况）。
+        不按 status 过滤 —— 本方案不改 status。
+        """
+        active = await self._active_turn_nos(conversation_id)
+        stmt = select(Turn).where(
+            Turn.conversation_id == conversation_id,
+            Turn.user_id == user_id,
+            Turn.project_id == project_id,
+        )
+        if active:
+            stmt = stmt.where(Turn.turn_no.in_(active))
+        stmt = stmt.order_by(Turn.turn_no.asc())
         async with self._db.session() as s:
-            rows = (await s.execute(
-                select(Turn).where(
-                    Turn.conversation_id == conversation_id,
-                    Turn.user_id == user_id,
-                    Turn.project_id == project_id,
-                ).order_by(Turn.turn_no.asc())
-            )).scalars().all()
+            rows = (await s.execute(stmt)).scalars().all()
         return list(rows)
 
     # ==================== 记忆蒸馏（R5 阶段 3）====================
