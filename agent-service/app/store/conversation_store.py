@@ -42,6 +42,11 @@ class ConversationStore:
         # 优先读 Redis
         ctx = await self._redis.load_or_none(user_id, project_id, conversation_id)
         if ctx is not None:
+            latest = await self._repo.load_context(user_id, project_id, conversation_id)
+            # Redis 落后 MySQL && MySQL 快照存在 → 用 MySQL 快照覆盖并回填 Redis
+            if latest is not None and latest.budget.turns > ctx.budget.turns:
+                await self._redis.save(latest)
+                return latest
             return ctx
         # 再读 MySQL
         ctx = await self._repo.load_context(user_id, project_id, conversation_id)

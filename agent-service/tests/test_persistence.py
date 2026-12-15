@@ -316,3 +316,23 @@ async def test_load_turns_follows_head_lineage(repo):
     await repo.rollback_to(_USER_ID, _PROJECT_ID, cid, 3)
     turns = await repo.load_turns(_USER_ID, _PROJECT_ID, cid)
     assert [t.turn_no for t in turns] == [1, 2, 3]
+
+
+async def test_load_stale_redis_refreshes_from_mysql(repo):
+    cid = f"c_test_{uuid.uuid4().hex[:8]}"
+    ctx = _ctx(cid)
+    for q in ["问题一", "问题二", "问题三"]:
+        ctx.begin_turn(q); ctx.finish_turn("OK", 1)
+        await repo.commit_turn(ctx, _USER_ID, _PROJECT_ID)
+
+    cs = FakeContextStore()
+    stale = await repo.load_snapshot(_USER_ID, _PROJECT_ID, cid, 1)   # 第 1 轮末
+    assert stale is not None
+    await cs.save(stale)                       # Redis 落后：只有 1 轮
+    assert cs.peek(_PROJECT_ID, cid).budget.turns == 1
+
+    from app.store.conversation_store import ConversationStore
+    store = ConversationStore(context_store=cs, repo=repo)
+    got = await store.load_or_none(_USER_ID, _PROJECT_ID, cid)
+    assert got is not None and got.budget.turns == 3   # 对齐到 MySQL 最新 3 轮
+    assert cs.peek(_PROJECT_ID, cid).budget.turns == 3   # 且回填进 Redis
