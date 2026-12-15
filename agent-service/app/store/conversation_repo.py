@@ -22,7 +22,7 @@ from typing import Any
 from sqlalchemy import and_, delete, func, select, text, update
 
 from app.config import settings
-from app.models.context import AgentContext, ChatMessage, MessageRole
+from app.models.context import AgentContext, ChatMessage, MessageRole, TurnArtifacts
 from app.store.db import Database
 from app.store.orm import ContextSnapshot, Conversation, Turn
 
@@ -31,6 +31,14 @@ logger = logging.getLogger(__name__)
 
 class ConversationForbidden(Exception):
     """会话存在，但不属于这个 user + project。"""
+
+
+class RollbackError(Exception):
+    """回滚目标非法。`.reason` 区分 invalid_turn / unknown_turn / is_current。"""
+
+    def __init__(self, target_turn_no: int, *, reason: str) -> None:
+        super().__init__(f"rollback to turn {target_turn_no}: {reason}")
+        self.reason = reason
 
 
 class ConversationRepo:
@@ -225,7 +233,53 @@ class ConversationRepo:
         """
         delta = ctx.messages[ctx.turn_start:]
         payload = build_turn_payload(ctx, delta, self.max_payload_bytes)
+        return await self._persist_round(
+            ctx, user_id, project_id,
+            insert_turn=True, payload=payload,
+            source=None, parent_turn_no=None,
+        )
 
+    async def rollback_to(
+        self, user_id: int, project_id: int, conversation_id: str, target_turn_no: int
+    ) -> AgentContext:
+        """回滚到任意历史轮：读目标轮快照 → 复制为新 fork 行成为新 head。
+
+        旧分支的快照与 `agent_turn` 流水原样保留，不改任何 status。校验全部在
+        任何 INSERT 之前完成——失败绝不留半截 fork 行。
+        """
+        if target_turn_no <= 0:
+            raise RollbackError(target_turn_no, reason="invalid_turn")
+        latest = await self.load_turn_count(user_id, project_id, conversation_id)
+        if target_turn_no == latest:
+            raise RollbackError(target_turn_no, reason="is_current")
+        ctx = await self.load_snapshot(user_id, project_id, conversation_id, target_turn_no)
+        if ctx is None:
+            raise RollbackError(target_turn_no, reason="unknown_turn")
+
+        ctx.turn = TurnArtifacts()
+        ctx.turn_start = len(ctx.messages)
+        await self._persist_round(
+            ctx, user_id, project_id,
+            insert_turn=False, payload=None,
+            source="fork", parent_turn_no=target_turn_no,
+        )
+        return ctx
+
+    async def _persist_round(
+        self, ctx: AgentContext, user_id: int, project_id: int, *,
+        insert_turn: bool, payload: dict[str, Any] | None, source: str | None,
+        parent_turn_no: int | None,
+    ) -> int:
+        """锁会话行 → 发号 → (可选)插 agent_turn → 插快照行。返回新 turn_no。
+
+        `insert_turn=True`（commit_turn）：在持锁后查 `max(agent_context.turn_no)`
+        派生 `parent_turn_no` 与 `snapshot_source`（无快照 → None / "input"，
+        否则最新轮 / "loop"），忽略入参 `source` / `parent_turn_no`。
+        `insert_turn=False`（rollback_to fork）：使用显式 `source="fork"` 与
+        `parent_turn_no=target_turn_no`。
+        """
+        if insert_turn and payload is None:
+            raise ValueError("insert_turn=True 时必须提供 payload")
         async with self._db.session() as s:
             async with s.begin():
                 conv = (await s.execute(
@@ -246,7 +300,7 @@ class ConversationRepo:
                         project_id=project_id,
                         title=_title(ctx),
                         turn_count=0,
-                        graph_rev_at_start=payload["graph_rev"],
+                        graph_rev_at_start=(payload or {}).get("graph_rev", 0),
                         status="ACTIVE",
                     )
                     s.add(conv)
@@ -257,31 +311,34 @@ class ConversationRepo:
                     conv.turn_count += 1
                     turn_no = conv.turn_count
 
-                s.add(Turn(
-                    conversation_id=ctx.conversation_id,
-                    user_id=user_id,
-                    project_id=project_id,
-                    turn_no=turn_no,
-                    **payload,
-                ))
+                if insert_turn:
+                    s.add(Turn(
+                        conversation_id=ctx.conversation_id,
+                        user_id=user_id,
+                        project_id=project_id,
+                        turn_no=turn_no,
+                        **payload,
+                    ))
+                    # 持锁后派生 parent：旧会话（迁移后无快照行）→ None/"input"；
+                    # 并发 commit 也按已提交的最新快照链接，不会共用陈旧 parent。
+                    latest_turn_no = (await s.execute(
+                        select(func.max(ContextSnapshot.turn_no))
+                        .where(ContextSnapshot.conversation_id == ctx.conversation_id)
+                    )).scalar_one_or_none()
+                    parent_turn_no = latest_turn_no
+                    source = "input" if latest_turn_no is None else "loop"
 
                 # 权威值必须在序列化**之前**回填：快照里的 user_id / budget.turns
                 # 是给下一次 load 用的，晚一步就永远是上一轮的旧值。
                 ctx.user_id = user_id
                 ctx.budget.turns = turn_no
                 state = ctx.model_dump(mode="json", by_alias=True)
-                latest_turn_no = (await s.execute(
-                    select(ContextSnapshot.turn_no)
-                    .where(ContextSnapshot.conversation_id == ctx.conversation_id)
-                    .order_by(ContextSnapshot.turn_no.desc())
-                    .limit(1)
-                )).scalar_one_or_none()
                 s.add(ContextSnapshot(
                     conversation_id=ctx.conversation_id,
                     turn_no=turn_no,
                     user_id=user_id, project_id=project_id,
-                    parent_turn_no=latest_turn_no,          # None 当首轮
-                    snapshot_source="input" if latest_turn_no is None else "loop",
+                    parent_turn_no=parent_turn_no,
+                    snapshot_source=source,
                     snapshot_ts=datetime.now(timezone.utc).isoformat(),
                     state_json=state, model_version=ctx.version,
                 ))
