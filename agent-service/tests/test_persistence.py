@@ -159,3 +159,22 @@ async def test_duplicate_snapshot_turn_raises(repo):
                 state_json={"n": 2},
             ))
             await s.flush()
+
+
+async def test_commit_appends_snapshot_row_and_loads_latest(repo):
+    cid = f"c_test_{uuid.uuid4().hex[:8]}"
+    ctx = _ctx(cid)
+    for i, q in enumerate(["问题一", "问题二", "问题三"], start=1):
+        ctx.begin_turn(q); ctx.append_answer(f"答{i}"); ctx.finish_turn("OK", 1)
+        assert await repo.commit_turn(ctx, _USER_ID, _PROJECT_ID) == i
+
+    loaded = await repo.load_context(_USER_ID, _PROJECT_ID, cid)
+    assert loaded is not None and loaded.budget.turns == 3
+    users = [m.content for m in loaded.messages if m.role.value == "user"]
+    assert users == ["问题一", "问题二", "问题三"]
+
+    # 任意轮可单独读（时间旅行的读侧）
+    snap2 = await repo.load_snapshot(_USER_ID, _PROJECT_ID, cid, 2)
+    assert snap2 is not None
+    assert [m.content for m in snap2.messages if m.role.value == "user"] == ["问题一", "问题二"]
+    assert await repo.load_snapshot(_USER_ID, _PROJECT_ID, cid, 99) is None

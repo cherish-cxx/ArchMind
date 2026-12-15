@@ -2,7 +2,7 @@
 
 - `agent_conversation`：会话索引 + 序列计数器
 - `agent_turn`：回合流水（只追加）
-- `agent_context`：状态快照（覆盖写）
+- `agent_context`：状态快照链（每轮一行，`parent_turn_no` 指向上轮）
 - `agent_memory`：跨会话的派生记忆（软状态，只追加 + 状态迁移）
 
 **列名是数据库契约**，迁移脚本按这里生成；改字段必须同时改迁移。

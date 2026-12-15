@@ -7,7 +7,7 @@
 
 `agent_conversation.turn_count` 是唯一发号来源。整个 `commit_turn` 在一个事务里：
 
-    锁住会话行 → turn_no = turn_count + 1 → 插 turn → 覆盖 context
+    锁住会话行 → turn_no = turn_count + 1 → 插 turn → 追加快照行（每轮一行）
 
 任何一步失败都回滚，计数器也退回去 —— 所以 `turn_no` 连续、不跳号、不重号。
 唯一索引 `(conversation_id, turn_no)` 是最后一道保险。
@@ -16,6 +16,7 @@
 import dataclasses
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import and_, delete, func, select, text, update
@@ -47,24 +48,45 @@ class ConversationRepo:
     async def load_context(
         self, user_id: int, project_id: int, conversation_id: str
     ) -> AgentContext | None:
-        """从 `agent_context.state_json` 读回快照。租户过滤在 SQL 里，不在 Python 里。"""
+        """从 `agent_context.state_json` 读回最新一轮快照。租户过滤在 SQL 里，不在 Python 里。"""
         async with self._db.session() as s:
             row = (await s.execute(
                 select(ContextSnapshot.state_json).where(
                     ContextSnapshot.conversation_id == conversation_id,
                     ContextSnapshot.user_id == user_id,
                     ContextSnapshot.project_id == project_id,
+                ).order_by(ContextSnapshot.turn_no.desc()).limit(1)
+            )).scalar_one_or_none()
+        return _deserialize_snapshot(row, conversation_id)
+
+    async def load_snapshot(
+        self, user_id: int, project_id: int, conversation_id: str, turn_no: int
+    ) -> AgentContext | None:
+        """按 turn_no 读任意一轮快照（时间旅行的读侧）。"""
+        async with self._db.session() as s:
+            row = (await s.execute(
+                select(ContextSnapshot.state_json).where(
+                    ContextSnapshot.conversation_id == conversation_id,
+                    ContextSnapshot.user_id == user_id,
+                    ContextSnapshot.project_id == project_id,
+                    ContextSnapshot.turn_no == turn_no,
                 )
             )).scalar_one_or_none()
-        if row is None:
-            return None
-        try:
-            return AgentContext.model_validate(row)
-        except Exception as e:  # noqa: BLE001 —— 坏了就当不存在，由上层重建
-            logger.warning(
-                "agent_context 反序列化失败，按不存在处理 cid=%s: %s", conversation_id, e
+        return _deserialize_snapshot(row, conversation_id)
+
+    async def list_snapshots(
+        self, conversation_id: str, *, before: int | None = None, limit: int = 50
+    ) -> list[ContextSnapshot]:
+        """按 turn_no 倒序列出快照行；`before` 非空只取更早的轮。"""
+        async with self._db.session() as s:
+            stmt = select(ContextSnapshot).where(
+                ContextSnapshot.conversation_id == conversation_id,
             )
-            return None
+            if before is not None:
+                stmt = stmt.where(ContextSnapshot.turn_no < before)
+            stmt = stmt.order_by(ContextSnapshot.turn_no.desc()).limit(limit)
+            rows = (await s.execute(stmt)).scalars().all()
+        return list(rows)
 
     async def load_turn_count(
         self, user_id: int, project_id: int, conversation_id: str
@@ -248,21 +270,21 @@ class ConversationRepo:
                 ctx.user_id = user_id
                 ctx.budget.turns = turn_no
                 state = ctx.model_dump(mode="json", by_alias=True)
-                snap = await s.get(ContextSnapshot, ctx.conversation_id)
-                if snap is None:
-                    s.add(ContextSnapshot(
-                        conversation_id=ctx.conversation_id,
-                        user_id=user_id,
-                        project_id=project_id,
-                        state_json=state,
-                        model_version=ctx.version,
-                    ))
-                elif snap.user_id != user_id or snap.project_id != project_id:
-                    raise ConversationForbidden(ctx.conversation_id)
-                else:
-                    snap.state_json = state
-                    snap.model_version = ctx.version
-                    snap.updated_at = func.now(3)
+                latest_turn_no = (await s.execute(
+                    select(ContextSnapshot.turn_no)
+                    .where(ContextSnapshot.conversation_id == ctx.conversation_id)
+                    .order_by(ContextSnapshot.turn_no.desc())
+                    .limit(1)
+                )).scalar_one_or_none()
+                s.add(ContextSnapshot(
+                    conversation_id=ctx.conversation_id,
+                    turn_no=turn_no,
+                    user_id=user_id, project_id=project_id,
+                    parent_turn_no=latest_turn_no,          # None 当首轮
+                    snapshot_source="input" if latest_turn_no is None else "loop",
+                    snapshot_ts=datetime.now(timezone.utc).isoformat(),
+                    state_json=state, model_version=ctx.version,
+                ))
 
         return turn_no
 
@@ -301,6 +323,19 @@ class ConversationRepo:
 
 
 # ==================== 行构造 ====================
+
+
+def _deserialize_snapshot(row: Any, conversation_id: str) -> AgentContext | None:
+    """把 `agent_context.state_json` 反序列化成 `AgentContext`；坏了当不存在。"""
+    if row is None:
+        return None
+    try:
+        return AgentContext.model_validate(row)
+    except Exception as e:  # noqa: BLE001 —— 坏了就当不存在，由上层重建
+        logger.warning(
+            "agent_context 反序列化失败，按不存在处理 cid=%s: %s", conversation_id, e
+        )
+        return None
 
 
 def build_turn_payload(
