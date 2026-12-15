@@ -12,12 +12,12 @@ import os
 import uuid
 
 import pytest
-from sqlalchemy import delete, text
+from sqlalchemy import delete, select, text
 
 from app.models.context import AgentContext
 from app.store.db import Database
 from app.store.conversation_repo import ConversationRepo
-from app.store.orm import Conversation
+from app.store.orm import ContextSnapshot, Conversation
 
 pytestmark = pytest.mark.asyncio
 
@@ -108,3 +108,54 @@ async def test_commit_to_foreign_conversation_is_forbidden(repo):
     other.finish_turn("OK", 1)
     with pytest.raises(ConversationForbidden):
         await repo.commit_turn(other, _USER_ID + 1, _PROJECT_ID)
+
+
+async def test_context_table_stores_one_row_per_turn(repo):
+    cid = f"c_test_{uuid.uuid4().hex[:8]}"
+    # 同一会话直接向快照表插 turn 1、turn 2 两行 —— 旧表 PK=conversation_id 只放得下一行
+    async with repo._db.session() as s:
+        async with s.begin():
+            # FK：快照行引用 agent_conversation，必须先建会话行再插快照
+            s.add(Conversation(id=cid, user_id=_USER_ID, project_id=_PROJECT_ID, turn_count=0))
+            await s.flush()
+            s.add(ContextSnapshot(
+                conversation_id=cid, turn_no=1, user_id=_USER_ID,
+                project_id=_PROJECT_ID, parent_turn_no=None,
+                snapshot_source="input", snapshot_ts="2026-12-15T00:00:00+00:00",
+                state_json={"n": 1},
+            ))
+            s.add(ContextSnapshot(
+                conversation_id=cid, turn_no=2, user_id=_USER_ID,
+                project_id=_PROJECT_ID, parent_turn_no=1,
+                snapshot_source="loop", snapshot_ts="2026-12-15T00:00:01+00:00",
+                state_json={"n": 2},
+            ))
+        rows = (await s.execute(
+            select(ContextSnapshot.state_json).where(ContextSnapshot.conversation_id == cid)
+        )).scalars().all()
+    assert len(rows) == 2
+
+
+async def test_duplicate_snapshot_turn_raises(repo):
+    cid = f"c_test_{uuid.uuid4().hex[:8]}"
+    async with repo._db.session() as s:
+        async with s.begin():
+            # FK：先建会话行
+            s.add(Conversation(id=cid, user_id=_USER_ID, project_id=_PROJECT_ID, turn_count=0))
+            await s.flush()
+            s.add(ContextSnapshot(
+                conversation_id=cid, turn_no=5, user_id=_USER_ID,
+                project_id=_PROJECT_ID, parent_turn_no=None,
+                snapshot_source="loop", snapshot_ts="2026-12-15T00:00:00+00:00",
+                state_json={"n": 1},
+            ))
+    # 另开事务再插同轮：必须由数据库复合主键兜底拒绝
+    async with repo._db.session() as s:
+        with pytest.raises(Exception):    # IntegrityError
+            s.add(ContextSnapshot(
+                conversation_id=cid, turn_no=5, user_id=_USER_ID,
+                project_id=_PROJECT_ID, parent_turn_no=None,
+                snapshot_source="loop", snapshot_ts="2026-12-15T00:00:01+00:00",
+                state_json={"n": 2},
+            ))
+            await s.flush()

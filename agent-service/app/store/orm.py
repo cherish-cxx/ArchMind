@@ -18,6 +18,7 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -122,17 +123,19 @@ class Turn(Base):
 class ContextSnapshot(Base):
     __tablename__ = "agent_context"
 
-    conversation_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey("agent_conversation.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
+    conversation_id: Mapped[str] = mapped_column(String(64), ForeignKey("agent_conversation.id", ondelete="CASCADE"), nullable=False)
+    turn_no: Mapped[int] = mapped_column(Integer, nullable=False)
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     project_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    parent_turn_no: Mapped[int | None] = mapped_column(Integer, nullable=True)  # NULL = 源头轮
+    snapshot_source: Mapped[str] = mapped_column(String(16), nullable=False, default="input")
+    snapshot_ts: Mapped[str] = mapped_column(String(32), nullable=False)  # ISO8601
     state_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     model_version: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
-    updated_at: Mapped[datetime] = mapped_column(
-        DATETIME(fsp=3), nullable=False, server_default=func.now(3), onupdate=func.now(3)
+
+    __table_args__ = (
+        PrimaryKeyConstraint("conversation_id", "turn_no", name="pk_agent_context_conv_turn"),
+        Index("idx_agent_context_owner", "user_id", "project_id", "turn_no"),
     )
 
 
