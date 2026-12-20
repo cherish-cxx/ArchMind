@@ -1,8 +1,7 @@
 """工具参数的校验与归一化（R6）。
 
 **纯函数**：只依赖 `TOOL_SCHEMAS`，不碰网络、日志、上下文和预算。
-当前没有调用方 —— legacy 分发传的本来就是合法参数；等 `agent_loop`
-落地后由统一执行入口调用，所以这里不改变任何现有行为。
+由 `prepare_tool` 统一调用，缓存键和实际派发共用一份结果。
 
 归一化和拒绝的边界：
 
@@ -114,7 +113,7 @@ def _as_int(
             number = int(value.strip())
         except ValueError:
             raise ToolError.invalid_arguments(
-                field=key, hint=f"{key} 必须是整数，收到 {value!r}"
+                field=key, hint=f"{key} 必须是整数"
             ) from None
         notes.append(f"{key}: 字符串转整数")
     else:
@@ -139,8 +138,9 @@ def _as_str(
         raise ToolError.invalid_arguments(
             field=key, hint=f"{key} 必须是字符串，收到 {type(value).__name__}"
         )
-    text = value.strip()
-    if not text:
+    # 领域和能力 uid 由 Java 生成，空白也可能属于标识本身。
+    text = value if key in {"areaUid", "capabilityUid"} else value.strip()
+    if not text.strip():
         raise ToolError.invalid_arguments(field=key, hint=f"{key} 不能为空")
     if len(text) > _STRING_MAX:
         raise ToolError.invalid_arguments(
@@ -152,7 +152,7 @@ def _as_str(
         canonical = text.upper()
         if canonical not in enum:
             raise ToolError.invalid_arguments(
-                field=key, hint=f"{key} 只能是 {'/'.join(enum)}，收到 {text!r}"
+                field=key, hint=f"{key} 只能是 {'/'.join(enum)}"
             )
         if canonical != text:
             notes.append(f"{key}: 大小写已归一")
@@ -184,8 +184,12 @@ def _normalize_uids(tool: str, args: dict[str, Any], notes: list[str]) -> None:
                 "不确定签名时改传 uid（类名），由工具自己挑方法"
             ),
         )
-    if tool == "call-chain" and owner_of(method_uid) != args.get("uid"):
+    if "uid" in args and owner_of(method_uid) != args["uid"]:
         raise ToolError.invalid_arguments(
             field="methodUid",
             hint="methodUid 不属于 uid 指定的类；两者必须一致",
         )
+    # method-body 实际只把 methodUid 传给 Java。避免用无关的已知 uid
+    # 绕过起点检查，也避免同一个方法多出一份缓存。
+    if tool == "method-body":
+        args.pop("uid", None)

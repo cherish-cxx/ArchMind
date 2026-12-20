@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from app.core.guard import split_citations
+from app.core.tool_render import public_tool_note
 from app.models.response import Citation, NodeRefType, Section
 from app.models.tool import CallChain, GapReason, ProjectOverview, ToolEnvelope
 
@@ -61,8 +62,8 @@ def _parse_and_ground(text: str, evidenced: set[str]) -> ExplainResult:
     """
     try:
         raw = json.loads(text)
-    except ValueError as e:
-        raise ExplainParseError(f"{type(e).__name__}: {e}；原文前 200 字：{text[:200]!r}") from e
+    except (ValueError, RecursionError) as e:
+        raise ExplainParseError("回答参数不是有效 JSON") from e
     if not isinstance(raw, dict):
         raise ExplainParseError(f"顶层不是对象：{type(raw).__name__}")
 
@@ -86,12 +87,7 @@ def _parse_and_ground(text: str, evidenced: set[str]) -> ExplainResult:
         ]
         grounded, ungrounded = split_citations(proposed, evidenced)
         if ungrounded:
-            # error 级：幻觉引用是这个系统最该被盯住的信号，不能只 warn。
-            # 带上段标题，否则日志只能说「这条回答引用了不存在的东西」，定位不到是哪个论断编的。
-            logger.error(
-                "第 %d 段《%s》引用了 %d 个不存在的 uid，已剔除：%s",
-                i, item.get("title") or "-", len(ungrounded), [c.uid for c in ungrounded][:5],
-            )
+            logger.error("第 %d 段有 %d 个无依据引用，已剔除", i, len(ungrounded))
 
         title = item.get("title")
         sections.append(Section(
@@ -177,7 +173,7 @@ def template_answer(
 
     for env in envelopes:
         if not env.ok:
-            parts.append(f"这个我答不了：{env.note or '工具没有给出原因'}")
+            parts.append(f"这个我答不了：{public_tool_note(env.note)}")
             continue
         data: Any = env.data
         if isinstance(data, CallChain):

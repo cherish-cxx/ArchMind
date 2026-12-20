@@ -28,6 +28,6 @@ def add_step(
     if on_step is not None:
         try:
             on_step(step)
-        except Exception:  # noqa: BLE001 —— 观察者坏了不该毁掉这一轮
-            logger.warning("on_step 回调失败（步骤 %s）", step.n, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 —— 观察者坏了不该毁掉这一轮
+            logger.warning("on_step 回调失败（步骤 %s）：%s", step.n, type(exc).__name__)
     return step

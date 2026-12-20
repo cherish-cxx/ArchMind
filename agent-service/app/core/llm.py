@@ -140,13 +140,21 @@ def parse_completion(body: dict[str, Any]) -> LLMResult:
     """
     try:
         message = body["choices"][0]["message"]
+        if not isinstance(message, dict):
+            raise TypeError("message 必须是对象")
         content = message.get("content")
         if content is not None and not isinstance(content, str):
             raise TypeError(f"content 不是字符串：{type(content).__name__}")
         tool_calls = _parse_tool_calls(message.get("tool_calls"))
-        usage = body.get("usage") or {}
-    except (ValueError, KeyError, IndexError, TypeError) as e:
-        raise LLMResponseError(f"响应形状不对：{type(e).__name__}: {e}") from e
+        usage = body.get("usage")
+        if usage is None:
+            usage = {}
+        if not isinstance(usage, dict):
+            raise TypeError("usage 必须是对象")
+        tokens_in = int(usage.get("prompt_tokens", 0))
+        tokens_out = int(usage.get("completion_tokens", 0))
+    except (ValueError, KeyError, IndexError, TypeError, OverflowError) as e:
+        raise LLMResponseError(f"响应形状不对：{type(e).__name__}") from e
 
     if not content and not tool_calls:
         raise LLMResponseError("响应里既没有 content 也没有 tool_calls")
@@ -154,8 +162,8 @@ def parse_completion(body: dict[str, Any]) -> LLMResult:
     return LLMResult(
         content=content,
         tool_calls=tool_calls,
-        tokens_in=int(usage.get("prompt_tokens", 0)),
-        tokens_out=int(usage.get("completion_tokens", 0)),
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
     )
 
 
@@ -166,6 +174,7 @@ def _parse_tool_calls(raw: Any) -> tuple[ToolCall, ...]:
         raise TypeError(f"tool_calls 不是数组：{type(raw).__name__}")
 
     calls: list[ToolCall] = []
+    seen_ids: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
             raise TypeError(f"tool_calls 里有非对象元素：{type(item).__name__}")
@@ -178,6 +187,9 @@ def _parse_tool_calls(raw: Any) -> tuple[ToolCall, ...]:
         arguments = function.get("arguments", "")
         if not isinstance(call_id, str) or not call_id:
             raise TypeError("tool_call 缺少 id")
+        if call_id in seen_ids:
+            raise ValueError("同批 tool_call 的 id 重复，无法唯一配对")
+        seen_ids.add(call_id)
         if not isinstance(name, str) or not name:
             raise TypeError("tool_call 缺少 name")
         if not isinstance(arguments, str):
@@ -267,20 +279,22 @@ class LLMClient:
         #发送POST请求
         try:
             resp = await self._client.post(_CHAT_PATH, json=payload)
+        except httpx.DecodingError as e:
+            raise LLMResponseError("模型响应编码异常") from e
         except httpx.TransportError as e:
             # 超时和连不上合并成一种 —— 对调用方来说处置方式相同（降级），
             # 分开只会逼它写两个 except 做同一件事。
-            raise LLMTransportError(f"{type(e).__name__}: {e}") from e
+            raise LLMTransportError(type(e).__name__) from e
 
         # Http状态码
         if resp.status_code != 200:
-            raise LLMResponseError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+            raise LLMResponseError(f"HTTP {resp.status_code}")
 
         # 解析返回JSON，组装LLMResult对象（形状校验在纯函数里，能单独测）
         try:
             body = resp.json()
-        except ValueError as e:
-            raise LLMResponseError(f"响应不是 JSON：{e}") from e
+        except (ValueError, RecursionError) as e:
+            raise LLMResponseError("模型响应不是有效 JSON") from e
 
         result = parse_completion(body)
         logger.info(

@@ -145,6 +145,17 @@ def test_missing_choices_is_rejected():
         parse_completion({"choices": []})
 
 
+@pytest.mark.parametrize("body", [
+    envelope({"tool_calls": [tool_call("repeated"), tool_call("repeated", "classes")]}),
+    {"choices": [{"message": None}]},
+    {**envelope({"content": "x"}), "usage": 1},
+    {**envelope({"content": "x"}), "usage": {"prompt_tokens": "bad"}},
+])
+def test_unpairable_or_malformed_batch_is_a_model_error(body):
+    with pytest.raises(LLMResponseError):
+        parse_completion(body)
+
+
 # ==================== 回填 ====================
 
 

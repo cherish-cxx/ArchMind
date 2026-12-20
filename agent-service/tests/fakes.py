@@ -55,7 +55,8 @@ class FakeLLM:
         tool_choice: str | dict[str, Any] | None = None,
     ) -> LLMResult:
         self.calls.append({
-            "messages": messages,
+            # 记录调用当时的消息，避免后续原地 append 改写已经发过的请求。
+            "messages": list(messages),
             "json_mode": json_mode,
             "temperature": temperature,
             "tools": tools,

@@ -8,13 +8,14 @@
 三条不变量都由**代码**保证，不交给模型：
   1. `citedUids` 必须是本轮 evidence 的子集 —— 复用 `explain.parse_answer`；
   2. 预算（步数 / 工具次数 / 模型次数）到点就停，并强制收尾；
-  3. 工具失败变成一条 `tool` 消息，不终止整轮 —— 只有认证错误往上抛。
+  3. 可恢复故障变成一条 `tool` 消息，鉴权、配置问题和外部取消向上传播。
 
 ⚠️ `ctx.focus` **只有 `navigate` 工具会写**：查图不等于改用户的画布。
 出图靠轮末从信封推导的 `uiCommands`；没有任何工具产出图时，回退到 `navigate`
 留下的最后一条命令。下一轮「它」的基准 = 本轮结束时的 `ctx.focus`。
 """
 
+from dataclasses import dataclass, field
 import json
 import logging
 import re
@@ -49,9 +50,12 @@ from app.core.prompt import (
     agent_system,
     render_candidates,
     render_capabilities,
-    render_tool_result,
+    bound_tool_content,
+    render_bounded_tool_result,
 )
 from app.core.retriever import Retriever
+from app.core.tool_policy import ToolExecutionState, ToolOutcome
+from app.core.tool_progress import BatchProgress
 from app.core.step_sink import add_step as _add_step
 from app.models.context import AgentContext, ChatMessage, MessageRole, ToolCall, ToolResult
 from app.models.memory import MemoryHit
@@ -68,7 +72,7 @@ from app.models.response import (
     UICmd,
     UiOp,
 )
-from app.models.tool import MethodBody, ToolEnvelope
+from app.models.tool import ToolEnvelope
 from app.tools.errors import ToolError
 from app.tools.executor import execute_tool
 from app.tools.java_client import (
@@ -76,6 +80,7 @@ from app.tools.java_client import (
     InternalAuthError,
     JavaClient,
     ToolTransportError,
+    ToolContractError,
 )
 from app.tools.registry import TOOLS, ToolContext, owner_of
 
@@ -194,7 +199,7 @@ _NAVIGATE_DEF: dict[str, Any] = {
 
 
 def tool_definitions() -> list[dict[str, Any]]:
-    """五个数据工具 + 导航 / 澄清 / 作答。顺序稳定，方便测试和日志对照。"""
+    """注册表中的数据工具与本地导航、澄清、作答工具，按稳定顺序提供给模型。"""
     definitions = [
         {
             "type": "function",
@@ -213,6 +218,52 @@ def tool_definitions() -> list[dict[str, Any]]:
 # ==================== 主入口 ====================
 
 
+@dataclass
+class _Findings:
+    """审计保留完整历史，回答、出图和源码引用仅使用当前版本的材料。"""
+
+    known: set[str]
+    messages: list[dict[str, Any]]
+    material_indices: list[int] = field(default_factory=list)
+    evidence: set[str] = field(default_factory=set)
+    envelopes: list[ToolEnvelope] = field(default_factory=list)
+    visible_types: set[str] = field(default_factory=set)
+    pending_types: set[str] = field(default_factory=set)
+    roster: set[str] | None = None
+
+    def start_plan(self) -> None:
+        # 同一批里先查源码再 answer 时，该回答还没有读过刚取回的内容。
+        self.visible_types.update(self.pending_types)
+        self.pending_types.clear()
+
+    def record(
+        self, ctx: AgentContext, call: ToolCall, outcome: ToolOutcome, visible_source: str
+    ) -> None:
+        if outcome.revision_changed:
+            # 只替换后续模型请求中的正文。调用 ID、历史请求和落库转录必须保持原样。
+            expired = _error_content("stale_graph", "图版本已变化，原查询结果已失效，请按需重新查询。")
+            for index in self.material_indices:
+                self.messages[index] = {**self.messages[index], "content": expired}
+            self.material_indices.clear()
+            self.known = _seed_known(ctx, ctx.turn.retrieval)
+            self.evidence.clear()
+            self.envelopes.clear()
+            self.visible_types.clear()
+            self.pending_types.clear()
+            self.roster = None
+        env = outcome.env
+        if env is None or outcome.kind == "cached":
+            return
+        ctx.turn.tool_results.append(ToolResult(call.name, env))
+        self.envelopes.append(env)
+        if not env.ok:
+            return
+        gained = evidence_uids([env])
+        self.evidence.update(gained)
+        self.known.update(gained | _collect_uids(env.data))
+        self.pending_types.update(_SOURCE_TYPE.findall(visible_source))
+
+
 async def run_agent_turn(
     ctx: AgentContext,
     message: str,
@@ -222,8 +273,14 @@ async def run_agent_turn(
     memory: MemoryService | None = None,
     *,
     on_step: StepHook | None = None,
+    retry_enabled: bool | None = None,
+    stall_guard_enabled: bool | None = None,
+    tool_deadline: float | None = None,
 ) -> AgentResponse:
     """跑一轮多步调查。
+
+    `tool_deadline` 可用 loop.time() 指定本轮数据工具的最晚外发和结束时间。
+    两个可选开关只覆盖本轮，便于在同一进程对照评测。
 
     `retriever` 只用来做**初始提示**（在第一次 LLM 之前），
     模型仍然可以自己再 `classes` 一次 —— 预检索是省一次往返，不是唯一入口。
@@ -262,107 +319,130 @@ async def run_agent_turn(
             )
     ctx.turn.memory_hits = memory_hits
 
-    known = _seed_known(ctx, retrieval)
-    evidence: set[str] = set()
-    cache: dict[str, ToolEnvelope] = {}
-    envelopes: list[ToolEnvelope] = []
-    #: `navigate` 想画到屏幕上的命令。只有本轮一个能产图的工具都没有时才用得上
-    #: —— 有 SHOW_PATH 时以前者为准，否则用户每次都会被打回焦点视图。
-    nav_commands: list[UICmd] = []
+    policy = ToolExecutionState()
+    policy.upstream_deadline = tool_deadline
+    progress = BatchProgress()
+    try:
+        return await _investigate(
+            ctx, message, java, llm, memory, steps, started, on_step, policy, progress,
+            settings.tool_retry_enabled if retry_enabled is None else retry_enabled,
+            settings.tool_stall_guard_enabled if stall_guard_enabled is None else stall_guard_enabled,
+        )
+    except (InternalAuthError, LLMNotConfiguredError) as exc:
+        logger.error("turn_failed run_id=%s reason=%s", policy.run_id, type(exc).__name__)
+        raise
+    finally:
+        # 不依赖 commit_turn。断连或致命错误也能核对派发次数。
+        ctx.turn.tool_metrics.update(
+            http_attempts=policy.http_attempts, retry_count=policy.retry_count,
+            cache_hits=policy.cache_hits, suppressed_count=policy.suppressed_count,
+            recovered_count=policy.recovered_count, failed_count=policy.failed_count,
+            stalled_batches=progress.stalled_batches, stop_candidates=progress.stop_candidates,
+            resumed_after_candidate=progress.resumed_after_candidate,
+        )
+        logger.info(
+            "turn_tools run_id=%s llm=%d queries=%d metrics=%s",
+            policy.run_id, ctx.budget.llm_calls_this_turn, ctx.budget.tool_calls_this_turn,
+            json.dumps(ctx.turn.tool_metrics, sort_keys=True),
+        )
 
-    # 将消息和记忆召回结果合并
+
+async def _investigate(
+    ctx: AgentContext, message: str, java: JavaClient, llm: Completer,
+    memory: MemoryService | None, steps: list[Step], started: float, on_step: StepHook | None,
+    policy: ToolExecutionState, progress: BatchProgress, retry_enabled: bool,
+    stall_guard_enabled: bool,
+) -> AgentResponse:
+    nav_commands: list[UICmd] = []
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": agent_system(ctx, memory_hits)},
+        {"role": "system", "content": agent_system(ctx, ctx.turn.memory_hits)},
         *ctx.to_llm_messages(),
     ]
 
+    findings = _Findings(_seed_known(ctx, ctx.turn.retrieval), messages)
+    evidence, envelopes = findings.evidence, findings.envelopes
     if ctx.method_uid:
-        await _prefetch_locked_method(
-            ctx, java, messages, known, cache, envelopes, evidence, steps, on_step
-        )
+        await _prefetch_locked_method(ctx, java, messages, findings, policy, steps, on_step)
 
+    force_reason = "本轮调查预算已用完"
     try:
-        while not _exhausted(ctx):
+        while not _exhausted(ctx) and not policy.expired():
+            findings.start_plan()
             result = await _ask(ctx, messages, llm, steps, on_step=on_step)
             _remember(ctx, messages, result)
-
             if not result.tool_calls:
-                # 模型只说话不调工具：不猜它的自由文本，去强制要一次结构化作答。
+                force_reason = "上一次没有给出结构化回答"
                 break
 
             for index, call in enumerate(result.tool_calls):
-                # answer 是最后一个调用的特殊情况，同样也是终止工具
                 if call.name == ANSWER:
-                    explanation = await _accept_answer(call, evidence, envelopes, java, ctx)
-                    if explanation is None:
-                        _append_tool(
-                            ctx, messages, call,
-                            _error_content(
-                                "invalid_arguments",
-                                "answer 的参数不合规：需要非空的 sections，每段有 body，"
-                                "citedUids 只能是字符串数组。请重试。",
-                                field="sections",
-                            ),
+                    explanation = await _accept_answer(call, findings, java, ctx)
+                    if explanation is not None:
+                        progress.finish_batch(terminal=True)
+                        _settle(ctx, messages, result.tool_calls[index:], accepted=call)
+                        return await _respond_answer(
+                            ctx, message, explanation, envelopes, evidence, steps, started,
+                            nav_commands, memory,
                         )
-                        continue
-                    # ★ 收尾前先把「answer 及之后没执行的调用」都补上 tool 消息 ——
-                    # 否则这份 messages 里会留下没有配对结果的 tool_call，下一轮直接 400。
-                    _settle(ctx, messages, result.tool_calls[index:])
-                    return await _respond_answer(
-                        ctx, message, explanation, envelopes, evidence, steps, started,
-                        nav_commands, memory,
+                    kind = "invalid"
+                    content = _error_content(
+                        "invalid_arguments",
+                        "answer 的参数不合规：需要非空的 sections，每段有 body，citedUids 只能是字符串数组。",
+                        field="sections",
                     )
-                #校验clarify的question是否合法
-                if call.name == CLARIFY:
+                elif call.name == CLARIFY:
                     asked = _accept_clarify(call)
-                    if asked is None:
-                        _append_tool(ctx, messages, call, _error_content(
-                            "invalid_arguments",
-                            "clarify 需要非空的 question；options 是可选的字符串数组。",
-                            field="question",
-                        ))
-                        continue
-                    question, options = asked
-                    _settle(ctx, messages, result.tool_calls[index:])
-                    return _respond_clarify(
-                        ctx, question, options, envelopes, steps, started
+                    if asked is not None:
+                        question, options = asked
+                        progress.finish_batch(terminal=True)
+                        _settle(ctx, messages, result.tool_calls[index:], accepted=call)
+                        return _respond_clarify(ctx, question, options, envelopes, steps, started)
+                    kind = "invalid"
+                    content = _error_content(
+                        "invalid_arguments", "clarify 需要非空的 question。", field="question",
                     )
-                # 本地导航工具，页面上下文跳转
-                if call.name == NAVIGATE:
-                    # 本地工具：不扣工具预算、不进缓存（back 两次就该退两级）。
-                    content, command = _run_navigate(ctx, call, known, steps, on_step)
-                    _append_tool(ctx, messages, call, content)
+                elif call.name == NAVIGATE:
+                    before = (ctx.focus, tuple(ctx.focus_stack))
+                    content, command = _run_navigate(ctx, call, findings.known, steps, on_step)
                     if command is not None:
-                        nav_commands.clear()
-                        nav_commands.append(command)
-                    continue
-
-                if not _tool_budget_left(ctx):
-                    _append_tool(
-                        ctx, messages, call,
-                        _error_content("budget", "本轮工具调用次数已用完，请直接调 answer 收尾"),
+                        nav_commands[:] = [command]
+                    changed = before != (ctx.focus, tuple(ctx.focus_stack))
+                    kind = "moved" if changed else ("invalid" if command is None else "unchanged")
+                else:
+                    # 已收到的批次必须逐个结清。预算只阻止新的外发，不阻止缓存命中。
+                    kind, content = await _run_call(
+                        ctx, call, java, findings, policy, steps, on_step, retry_enabled,
                     )
-                    continue
-
-                content, env = await _run_call(ctx, call, java, known, cache, steps, on_step)
                 _append_tool(ctx, messages, call, content)
-                if env is not None:
-                    envelopes.append(env)
-                    gained = evidence_uids([env])
-                    evidence |= gained           # 白名单：只认 envelope.evidence
-                    known |= gained | _collect_uids(env.data)   # 起点：连 data 里的 uid 也算
-                    
+                if call.name in TOOLS and kind not in ("invalid", "budget"):
+                    findings.material_indices.append(len(messages) - 1)
+                progress.observe(kind, call, content)
+
+            stalled = progress.finish_batch()
+            if stalled:
+                logger.info("turn_stall run_id=%s consecutive=%d", policy.run_id, stalled)
+            if stall_guard_enabled and not _exhausted(ctx) and not policy.expired():
+                if stalled >= 3:
+                    force_reason = "连续三次规划都没有获得新信息"
+                    ctx.turn.tool_metrics["stall_stops"] = 1
+                    break
+                if stalled == 2:
+                    messages.append({
+                        "role": "system",
+                        "content": "连续两次规划没有新进展。请换工具或调整参数，或根据已有证据作答并说明缺口。",
+                    })
+                    ctx.turn.tool_metrics["stall_prompts"] = 1
     except LLMNotConfiguredError:
         raise
     except LLMError as e:
-        logger.warning("循环里 LLM 不可用，退回模板：%s", e)
+        logger.warning("循环里 LLM 不可用，退回模板：%s", type(e).__name__)
         return await _template_response(
             ctx, message, envelopes, evidence, steps, started, nav_commands, memory
         )
 
     return await _force_answer(
-        ctx, message, java, messages, envelopes, evidence, steps, started, llm,
-        nav_commands, memory, on_step,
+        ctx, message, java, messages, findings, steps, started, llm,
+        nav_commands, memory, on_step, force_reason,
     )
 
 
@@ -404,7 +484,10 @@ async def _ask(
     })
     detail = f"规划#{ctx.budget.llm_calls_this_turn}"
     if result.tool_calls:
-        detail += "：" + "、".join(c.name for c in result.tool_calls)
+        detail += "：" + "、".join(
+            c.name if c.name in TOOLS or c.name in (ANSWER, CLARIFY, NAVIGATE) else "unknown_tool"
+            for c in result.tool_calls
+        )
     _add_step(steps, on_step, StepType.PLAN, detail, _ms(started))
     return result
 
@@ -413,162 +496,66 @@ async def _ask(
 
 
 async def _run_call(
-    ctx: AgentContext,
-    call: ToolCall,
-    java: JavaClient,
-    known: set[str],
-    cache: dict[str, ToolEnvelope],
-    steps: list[Step],
-    on_step: StepHook | None = None,
-) -> tuple[str, ToolEnvelope | None]:
-    """执行一次工具调用，返回 `(回填给模型的文本, 信封)`。
-
-    信封为 None 表示「没有新证据」：命中缓存、参数错、工具挂了都算。
-    这三种情况下模型仍然要收到一条 `tool` 消息，否则协议就断了。
-    """
-    key = _cache_key(call)
-    if key in cache:
-        logger.info("工具 %s 同参数重复调用，复用上一份结果（不扣预算）", call.name)
-        _add_step(steps, on_step, StepType.TOOL, f"{call.name}(cached)", 0)
-        return _clip(render_tool_result(cache[key])), None
-
-    try:
-        args = json.loads(call.arguments or "{}")
-    except ValueError as e:
-        return _clip(_error_content(
-            "invalid_arguments", f"arguments 不是合法 JSON：{e}", field="arguments"
-        )), None
-    if not isinstance(args, dict):
-        return _clip(_error_content(
-            "invalid_arguments", "arguments 必须是 JSON 对象", field="arguments"
-        )), None
-
+    ctx: AgentContext, call: ToolCall, java: JavaClient, findings: _Findings,
+    policy: ToolExecutionState, steps: list[Step], on_step: StepHook | None,
+    retry_enabled: bool, *, prefetch: bool = False,
+) -> tuple[str, str]:
+    """重试只发生在 policy 内。这里按最终结果处理一步展示和一份审计。"""
     started = time.perf_counter()
-    try:
-        env = await execute_tool(
-            call.name,
-            java,
-            ToolContext(project_id=ctx.project_id, known_uids=frozenset(known)),
-            args,
-        )
-    except InternalAuthError:
-        raise
-    except ToolError as e:
-        # 参数错 / 未知工具 / 起点不在已知集合 —— 都是「模型能自己改对」的失败。
-        _add_step(steps, on_step, StepType.TOOL,
-                  f"{call.name}({e.reason.value})", _ms(started))
-        return _clip(e.render()), None
-    except ToolTransportError as e:
-        logger.warning("工具 %s 不可用：%s", call.name, e)
-        _add_step(steps, on_step, StepType.TOOL, f"{call.name}(down)", _ms(started))
-        return _clip(_error_content("transport", f"{type(e).__name__}: {e}")), None
-
-    cache[key] = env
-    ctx.budget.tool_calls_this_turn += 1
-    ctx.turn.tool_results.append(ToolResult(call.name, env))
-    _add_step(
-        steps, on_step, StepType.TOOL,
-        f"{call.name}({args.get('uid') or args.get('methodUid') or '-'})",
-        _ms(started),
+    outcome = await policy.execute(
+        call, ctx, java, findings.known, retry_enabled=retry_enabled, prefetch=prefetch,
     )
-    return _clip(render_tool_result(env)), env
+    if prefetch and outcome.kind != "success":
+        return outcome.kind, ""
 
+    if outcome.env is not None:
+        rendered = render_bounded_tool_result(outcome.env, MAX_TOOL_MESSAGE_CHARS)
+        content = rendered.content
+        findings.record(ctx, call, outcome, rendered.visible_source)
+    else:
+        assert outcome.error is not None
+        content = bound_tool_content(outcome.error, MAX_TOOL_MESSAGE_CHARS)
 
-# ==================== 锁定方法 ====================
+    name = call.name if call.name in TOOLS else "unknown_tool"
+    _add_step(steps, on_step, StepType.TOOL, f"{name}({outcome.kind})", _ms(started))
+    return outcome.kind, content
 
 
 async def _prefetch_locked_method(
-    ctx: AgentContext,
-    java: JavaClient,
-    messages: list[dict[str, Any]],
-    known: set[str],
-    cache: dict[str, ToolEnvelope],
-    envelopes: list[ToolEnvelope],
-    evidence: set[str],
-    steps: list[Step],
-    on_step: StepHook | None = None,
+    ctx: AgentContext, java: JavaClient, messages: list[dict[str, Any]],
+    findings: _Findings, policy: ToolExecutionState, steps: list[Step], on_step: StepHook | None,
 ) -> None:
-    """用户锁了方法：循环开始前先把这段源码取回来，放进对话。
-
-    单步时代这是硬编码的第二步。循环里的模型**本来可以**自己调 `method-body`，
-    但没有任何东西保证它会调 —— 而"锁了方法"等于用户说「现在问的是这段代码」，
-    回答里没有那段代码的依据就是明显退步。所以这里替它取一次。
-
-    取不到就**静默跳过**：这是锦上添花的一步，不能拿次要信息换掉整轮。
-    """
-    assert ctx.method_uid is not None
-    started = time.perf_counter()
-    try:
-        env = await execute_tool(
-            "method-body",
-            java,
-            ToolContext(project_id=ctx.project_id, known_uids=frozenset(known)),
-            {"methodUid": ctx.method_uid, "maxLines": DEFAULT_METHOD_MAX_LINES},
-        )
-    except InternalAuthError:
-        raise
-    except (ToolError, ToolTransportError) as e:
-        logger.info("锁定方法 %s 预取失败，本轮按图作答：%s", ctx.method_uid, e)
-        return
-
-    if not env.ok:
-        logger.info("锁定方法 %s 取不到源码：%s", ctx.method_uid, env.note)
-        return
-
+    """预取仅在成功时构造在途交换。失败仍占首次外发预算，不影响模型主动查询。"""
     call = ToolCall(
-        id="call_locked_method",
-        name="method-body",
-        arguments=json.dumps({"methodUid": ctx.method_uid}, ensure_ascii=False),
+        id="call_locked_method", name="method-body",
+        arguments=json.dumps(
+            {"methodUid": ctx.method_uid, "maxLines": DEFAULT_METHOD_MAX_LINES}, ensure_ascii=False,
+        ),
     )
-    # 只进**在途**的 messages，不进 ctx.messages：这条交换是替模型做的，
-    # 而 commit_turn 的窗口收缩会把 tool 消息摘掉，留下一条空的 assistant 反而制造噪音。
-    # 审计轨迹在 `ctx.turn.tool_results` 里，那条会落库。
-    messages.append(LLMResult(content=None, tool_calls=(call,)).to_message())
-    messages.append({
-        "role": "tool",
-        "tool_call_id": call.id,
-        "content": _clip(render_tool_result(env)),
-    })
-
-    cache[_cache_key(call)] = env
-    ctx.budget.tool_calls_this_turn += 1
-    ctx.turn.tool_results.append(ToolResult("method-body", env))
-    envelopes.append(env)
-    gained = evidence_uids([env])
-    evidence |= gained
-    known |= gained | _collect_uids(env.data)
-    _add_step(steps, on_step, StepType.TOOL,
-              f"method-body({ctx.method_uid})", _ms(started))
+    kind, content = await _run_call(
+        ctx, call, java, findings, policy, steps, on_step, retry_enabled=False, prefetch=True,
+    )
+    if kind == "success":
+        messages.append(LLMResult(content=None, tool_calls=(call,)).to_message())
+        messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
+        findings.material_indices.append(len(messages) - 1)
 
 
 # ==================== 收尾 ====================
 
 
 async def _force_answer(
-    ctx: AgentContext,
-    message: str,
-    java: JavaClient,
-    messages: list[dict[str, Any]],
-    envelopes: list[ToolEnvelope],
-    evidence: set[str],
-    steps: list[Step],
-    started: float,
-    llm: Completer,
-    nav_commands: list[UICmd],
-    memory: MemoryService | None,
-    on_step: StepHook | None = None,
+    ctx: AgentContext, message: str, java: JavaClient, messages: list[dict[str, Any]],
+    findings: _Findings, steps: list[Step], started: float, llm: Completer,
+    nav_commands: list[UICmd], memory: MemoryService | None, on_step: StepHook | None,
+    reason: str,
 ) -> AgentResponse:
-    """预算耗尽 / 模型一直不给答案：逼一次 `answer`，再不行退回模板。
-
-    ⚠️ **不能只靠 `tool_choice` 指定函数名**：DeepSeek 只认
-    `none / auto / required`，传对象形式会被静默当成 `auto`。
-    2026-11 实测：强制收尾那次它照样调了 `method-body`，于是整轮退化成模板。
-    所以这里**只把 `answer` 这一个工具递过去**，再配 `required` ——
-    没有别的工具可选，它就没有跑偏的余地。
-    """
+    """只给 answer + required，防止模型忽略指定工具，再次发起调查。"""
+    findings.start_plan()
+    envelopes, evidence = findings.envelopes, findings.evidence
     nudge = {
         "role": "system",
-        "content": "本轮工具调用预算已用完。现在只能调用 answer 给出最终回答，不要再调用任何其他工具。",
+        "content": f"{reason}。现在只能调用 answer 给出最终回答，不要再调用任何其他工具。",
     }
     try:
         result = await _ask(
@@ -578,54 +565,40 @@ async def _force_answer(
     except LLMNotConfiguredError:
         raise
     except LLMError as e:
-        logger.warning("强制收尾失败：%s", e)
+        logger.warning("强制收尾失败：%s", type(e).__name__)
         return await _template_response(
             ctx, message, envelopes, evidence, steps, started, nav_commands, memory
         )
 
-    for call in result.tool_calls:
-        if call.name != ANSWER:
-            continue
-        explanation = await _accept_answer(call, evidence, envelopes, java, ctx)
-        if explanation is not None:
-            _settle(ctx, messages, result.tool_calls)
-            return await _respond_answer(
-                ctx, message, explanation, envelopes, evidence, steps, started,
-                nav_commands, memory,
-            )
-        break
+    # 强制答复同样属于模型转录，必须先记 assistant 再结清所有 ID。
+    _remember(ctx, messages, result)
+    candidate = next((c for c in result.tool_calls if c.name == ANSWER), None)
+    explanation = None
+    if candidate is not None:
+        explanation = await _accept_answer(candidate, findings, java, ctx)
+    _settle(ctx, messages, result.tool_calls, accepted=candidate, invalid=explanation is None)
+    if explanation is not None:
+        return await _respond_answer(
+            ctx, message, explanation, envelopes, evidence, steps, started,
+            nav_commands, memory,
+        )
 
     return await _template_response(
         ctx, message, envelopes, evidence, steps, started, nav_commands, memory
     )
 
-# answer工具的参数校验+grounding引用白名单构造函数：
-# 闹到模型输出的answer参数，先算擦胡允许被引用的全部uid白名单，在交给parse_answer解析校验，解析失败返回None
-async def _accept_answer(
-    call: ToolCall,
-    evidence: set[str],
-    envelopes: list[ToolEnvelope],
-    java: JavaClient,
-    ctx: AgentContext,
-) -> ExplainResult | None:
-    """`answer` 的参数就是旧 LLM #2 的 JSON —— 走同一套 grounding。
 
-    白名单 = 图上证据 ∪ 源码里出现过的类。后者是循环特有的：
-    读了 `method-body` 之后模型自然会引用源码里的类型，而那些类型
-    在图上没有边（见 `_source_uids`）。
-    """
-    # `await _source_uids(...)`：异步去查 Java 源码侧，判断这批新增 uid 是否属于**源码里出现的类 / 方法**（注释说的特殊放行规则：图数据库里没有关联边，但源码读到过的类型，也允许引用）
-    #并集，最终 `grounded` = 图检索得到的证据 uid **+ 源码里合法的源码 uid**，这就是本次回答**可以合法引用的 uid 白名单**
-    grounded = evidence | await _source_uids(
-        envelopes, java, ctx, _proposed_uids(call.arguments) - evidence
+async def _accept_answer(
+    call: ToolCall, findings: _Findings, java: JavaClient, ctx: AgentContext,
+) -> ExplainResult | None:
+    """图证据之外，只接受模型已读到且确有其类的源码引用。"""
+    grounded = findings.evidence | await _source_uids(
+        findings, java, ctx, _proposed_uids(call.arguments) - findings.evidence
     )
-    #`_proposed_uids(call.arguments)`：从模型这次 answer 的参数里提取它想要引用的所有 `citedUids`
-    #`- evidence`：筛掉已经在 `evidence` 里的 uid，剩下是模型想引用、但不在证据集合里的 uid
     try:
-        #`parse_answer`：解析模型输出的answer参数，校验是否合法，合法返回ExplainResult对象，不合法返回None
         return parse_answer(call.arguments, grounded)
-    except ExplainParseError as e:
-        logger.warning("answer 参数不合规：%s", e)
+    except ExplainParseError:
+        logger.warning("answer 参数不合规")
         return None
 
 
@@ -633,7 +606,7 @@ def _accept_clarify(call: ToolCall) -> tuple[str, list[str]] | None:
     """`clarify` 只要求一句非空的问话；options 是可选的字符串数组，最多留 3 个。"""
     try:
         args = json.loads(call.arguments or "{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(args, dict):
         return None
@@ -691,9 +664,9 @@ def _run_navigate(
     """
     try:
         args = json.loads(call.arguments or "{}")
-    except ValueError as e:
+    except (ValueError, RecursionError):
         return _error_content(
-            "invalid_arguments", f"arguments 不是合法 JSON：{e}", field="arguments"
+            "invalid_arguments", "arguments 不是合法 JSON", field="arguments"
         ), None
     if not isinstance(args, dict):
         return _error_content(
@@ -834,6 +807,7 @@ async def _template_response(
     ctx.turn.ui_commands = kept
     ctx.turn.graph = graph
     ctx.turn.steps = list(steps)
+    ctx.turn.degraded = True
     ctx.finish_turn("DEGRADED", _ms(started))
 
     return AgentResponse(
@@ -935,6 +909,7 @@ def _remember(ctx: AgentContext, messages: list[dict[str, Any]], result: LLMResu
 def _append_tool(
     ctx: AgentContext, messages: list[dict[str, Any]], call: ToolCall, content: str
 ) -> None:
+    content = bound_tool_content(content, MAX_TOOL_MESSAGE_CHARS)
     messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
     ctx.append_message(ChatMessage(
         role=MessageRole.TOOL,
@@ -944,13 +919,20 @@ def _append_tool(
     ))
 
 
-def _settle(ctx: AgentContext, messages: list[dict[str, Any]], calls: list[ToolCall]) -> None:
-    """给还没执行的调用补一条 tool 结果，保住「每个 tool_call 都有配对」这条协议。"""
+def _settle(
+    ctx: AgentContext, messages: list[dict[str, Any]], calls: tuple[ToolCall, ...],
+    *, accepted: ToolCall | None, invalid: bool = False,
+) -> None:
+    """只采纳真正执行的终止调用，其余调用按原顺序逐一标记。"""
     notes = {ANSWER: "已采纳为最终回答", CLARIFY: "已采纳为澄清"}
     for call in calls:
-        note = notes.get(call.name, "本轮已结束，未执行")
-        _append_tool(ctx, messages, call,
-                     json.dumps({"ok": True, "note": note}, ensure_ascii=False))
+        if call is not accepted:
+            content = _error_content("skipped", "本轮已结束，未执行")
+        elif invalid:
+            content = _error_content("invalid_arguments", "强制作答格式不合规，已降级")
+        else:
+            content = json.dumps({"ok": True, "note": notes[call.name]}, ensure_ascii=False)
+        _append_tool(ctx, messages, call, content)
 
 
 # ==================== 已知实体 ====================
@@ -986,7 +968,8 @@ def _seed_known(ctx: AgentContext, retrieval: Any) -> set[str]:
 _UID_FIELDS = frozenset({"qualifiedName", "uid", "from", "to", "owner", "entryClassUid"})
 
 #: 源码里的类名 token。`String` / `Integer` 这类也会命中，靠 roster 过滤掉。
-_SIMPLE_NAME = re.compile(r"\b[A-Z][A-Za-z0-9_]{2,}\b")
+# 保留显式包名，避免用 pkg.other.OrderDTO 为 pkg.shop.OrderDTO 背书。
+_SOURCE_TYPE = re.compile(r"\b(?:[a-z_$][\w$]*\.)*[A-Z][A-Za-z0-9_]{2,}\b")
 
 
 def _collect_uids(data: Any) -> set[str]:
@@ -1020,6 +1003,8 @@ def _collect_uids(data: Any) -> set[str]:
 def _uids_in(envelopes: list[ToolEnvelope]) -> set[str]:
     uids: set[str] = set()
     for env in envelopes:
+        if not env.ok:
+            continue
         uids |= _collect_uids(env.data)
         for e in env.evidence:
             uids.add(e.from_)
@@ -1028,20 +1013,22 @@ def _uids_in(envelopes: list[ToolEnvelope]) -> set[str]:
     return uids
 
 
-async def _class_uids(java: JavaClient, ctx: AgentContext) -> set[str]:
-    """项目全量类名表。**只进内存、不进 prompt、不扣工具预算**。
+async def _class_uids(java: JavaClient, ctx: AgentContext, graph_rev: int) -> set[str]:
+    """项目类名表（最多 200 项）。**只进内存、不进 prompt、不扣工具预算**。
 
     只在本轮读过源码、且源码里出现了花名册里没有的类名时才补这一次 ——
     它是**校验**用的权威名单，不是模型手里的工具。
     """
+    metrics = ctx.turn.tool_metrics
+    metrics["roster_attempts"] = metrics.get("roster_attempts", 0) + 1
     try:
         env = await execute_tool(
             "classes", java, ToolContext(project_id=ctx.project_id), {"limit": 200}
         )
-    except (ToolError, ToolTransportError) as e:
-        logger.info("补全类名表失败，引用只能按已知实体校验：%s", e)
+    except (ToolError, ToolTransportError, ToolContractError) as e:
+        logger.info("补全类名表失败，引用只能按已知实体校验：%s", type(e).__name__)
         return set()
-    if not env.ok or env.data is None:
+    if not env.ok or env.data is None or env.graph_rev != graph_rev:
         return set()
     # 不假设 data 一定是 list[ClassNode]：走通用采集，非清单形状自然得空集
     return _collect_uids(env.data)
@@ -1051,58 +1038,39 @@ def _proposed_uids(arguments: str) -> set[str]:
     """从 `answer` 的参数里取出模型提出的引用。只为校验用，不做别的。"""
     try:
         obj = json.loads(arguments or "{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return set()
     if not isinstance(obj, dict):
         return set()
 
-    uids: set[str] = set()
-    for section in obj.get("sections") or []:
-        if isinstance(section, dict):
-            uids.update(u for u in (section.get("citedUids") or []) if isinstance(u, str))
-    uids.update(u for u in (obj.get("citedUids") or []) if isinstance(u, str))
-    return uids
+    sections = obj.get("sections")
+    if sections is None:
+        sections = [obj]
+    if not isinstance(sections, list):
+        return set()
+    return {
+        uid for section in sections
+        if isinstance(section, dict) and isinstance(section.get("citedUids"), list)
+        for uid in section["citedUids"] if isinstance(uid, str)
+    }
 
 
 async def _source_uids(
-    envelopes: list[ToolEnvelope],
-    java: JavaClient,
-    ctx: AgentContext,
-    wanted: set[str],
+    findings: _Findings, java: JavaClient, ctx: AgentContext, wanted: set[str],
 ) -> set[str]:
-    """`wanted` 里**源码提到过、且图上真实存在**的那部分。
-
-    **为什么要放宽到源码**：局部变量类型不产生图的边
-    （`Order order = new Order()` 是方法体里的局部变量，而关系解析只认
-    字段 / 参数 / 返回类型 / 方法调用）。但模型确实读到了这段源码，
-    引用 `Order` 是有出处的 —— 把标准卡在「图上有没有边」，
-    等于让它亲眼看到的事实不算数。
-
-    两条边界：
-      - **只认模型自己给出的全限定名**，不做短名猜测 —— 同名不同包时
-        （`Order` 在 hmall 里有两份）猜哪一半都可能猜错；
-      - 仍然要求这个类在图里存在，否则引用会指向不存在的节点。
-        花名册只在「源码提到了、但本轮没查过」时才补一次
-        （只进内存、不进 prompt、不扣工具预算）。
-    """
-    bodies = [env.data for env in envelopes if isinstance(env.data, MethodBody)]
-    if not bodies or not wanted:
-        return set()
-
-    tokens = {
-        token
-        for data in bodies
-        for method in data.methods
-        for token in _SIMPLE_NAME.findall(method.code or "")
+    """只核验模型提出的完整 uid。同名类不互相替代，按图版本复用校验名单。"""
+    hits = {
+        uid for uid in wanted
+        if uid in findings.visible_types or uid.rsplit(".", 1)[-1] in findings.visible_types
     }
-    hits = {uid for uid in wanted if uid.rsplit(".", 1)[-1] in tokens}
     if not hits:
         return set()
-
-    uids = _uids_in(envelopes)
+    uids = _uids_in(findings.envelopes)
     if not hits <= uids:
-        uids |= await _class_uids(java, ctx)
-    return {uid for uid in hits if uid in uids}
+        if findings.roster is None:
+            findings.roster = await _class_uids(java, ctx, findings.envelopes[-1].graph_rev)
+        uids.update(findings.roster)
+    return hits & uids
 
 
 # ==================== 出图 ====================
@@ -1117,6 +1085,8 @@ def _ui_commands_for_all(
     取第一个（通常是最开始的 call-chain）最稳定。
     """
     for env in envelopes:
+        if not env.ok:
+            continue
         commands = ui_commands_for(env, ctx)
         if commands:
             return commands
@@ -1179,22 +1149,7 @@ def _exhausted(ctx: AgentContext) -> bool:
     )
 
 
-def _tool_budget_left(ctx: AgentContext) -> bool:
-    return ctx.budget.tool_calls_this_turn < ctx.budget.tool_calls_limit
-
-
 # ==================== 小工具 ====================
-
-
-def _cache_key(call: ToolCall) -> str:
-    """同工具 + 同参数 → 同一个键。参数按 key 排序，换个顺序也算同一个。"""
-    try:
-        canonical = json.dumps(
-            json.loads(call.arguments or "{}"), sort_keys=True, ensure_ascii=False
-        )
-    except ValueError:
-        canonical = call.arguments
-    return f"{call.name}:{canonical}"
 
 
 def _error_content(reason: str, hint: str, *, field: str | None = None) -> str:
@@ -1203,12 +1158,6 @@ def _error_content(reason: str, hint: str, *, field: str | None = None) -> str:
     if field is not None:
         payload["field"] = field
     return json.dumps(payload, ensure_ascii=False)
-
-
-def _clip(content: str) -> str:
-    if len(content) <= MAX_TOOL_MESSAGE_CHARS:
-        return content
-    return content[:MAX_TOOL_MESSAGE_CHARS] + "\n…（工具结果过长已截断，以上不是全部）"
 
 
 def _graph_rev(envelopes: list[ToolEnvelope]) -> int:
