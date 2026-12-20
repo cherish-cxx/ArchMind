@@ -1,5 +1,7 @@
 # ArchMind 地基完善：六维实现方向（对标 LangGraph / AutoGen / CrewAI / Anthropic / Temporal）
 
+> **历史稿（2026-12-16 起归档）**　后续地基改造统一维护在 [agent-service 的地基改造指南](../../../agent-service/2026-12-14-foundation-architecture-directions.md)。持久化已落地，下一项见[第三节「异常处理与重复调用」](../../../agent-service/2026-12-14-foundation-architecture-directions.md#phase-3)。下文保留当时的方案与推演，原有排期和示例不作为当前执行依据。
+
 > 更新时间：**2026-12-14**（2026-12-15 持久化最终定案已并入「二」「十一」）。这是**方向文档，不是执行计划**——定的是「每个维度借鉴谁、借鉴什么、落成本项目哪个代码位」，供逐维度再出实现计划。
 > 用户指令：「不要闭门造车，去借鉴甚至直接套用 LangGraph / AutoGen / CrewAI 以及前沿公司的实现思路，返回对应内容的实现方向。这一阶段优先完善地基，后续再进 R10。」
 >
