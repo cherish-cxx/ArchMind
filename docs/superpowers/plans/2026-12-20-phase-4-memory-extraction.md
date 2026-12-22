@@ -1,19 +1,19 @@
 # ArchMind 阶段四 · 记忆提取
 
-2026-12-20 · 设计与验收计划，尚未实施。对应[地基改造指南第四节](../../../agent-service/2026-12-14-foundation-architecture-directions.md#memory-write)。下文的代码链接直接指向仓库文件。
+2026-12-21 更新 · 4A、4B 已实现并通过隔离 MySQL 验证。4C、4D 保留为计划。对应[地基改造指南第四节](../../../agent-service/2026-12-14-foundation-architecture-directions.md#memory-write)。下文的代码链接直接指向仓库文件。
 
 **用户已确认的回滚规则**　显式保存和后台提取的记忆，只要在回滚前已经写入，都继续保留，仍可供同一用户在同一项目中跨会话使用。回滚只改变后续提取可以读取的轮次。切换分支不删记忆、不隐藏记忆、不重置已消费标记。图版本变化、到期、容量淘汰仍独立生效。
 
-**首个交付目标**　让后台和历史页看到同一条对话分支，然后只从其中未处理的问答提取。先交付 4A 的查询与测试，再接 4B 的事务校验。两批一起验收，才能证明提取过程中发生回滚也安全。
+**本次交付**　让后台和历史页看到同一条对话分支，然后只从其中未处理的问答提取。4A 负责选轮，4B 在模型返回后复核并原子提交。
 
 | 顺序 | 要回答的工程问题 | 完成标志 |
 | --- | --- | --- |
 | [4A 选轮](#a) | 现在可以读哪些轮？ | 先沿快照父链选轮，再分页。旧分支既不占名额，也不丢资格 |
-| [4B 来源与提交](#b) | 结论由哪一轮支持？写到一半失败怎么办？ | 逐条绑定轮次、版本、证据。记忆与消费标记一起提交 |
+| [4B 提取与整合](#b) | 什么值得记？依据是什么？ | 两类语义记忆有来源，提交前复核，记忆与消费标记一起提交 |
 | [4C 显式记忆](#c) | 什么时候能告诉用户“已记住”？ | 真实轮号、记忆行、回答和历史相符。提交失败没有成功确认 |
-| [4D 版本与索引](#d) | 图变了、向量库挂了，旧结论还能进提示词吗？ | 旧事实被拦截，写点和删点可补偿，重复或乱序执行不破坏新数据 |
+| [4D 召回校验](#d) | 向量命中仍然有效吗？ | MySQL 查不到或已失效的候选不会进入提示词 |
 
-除回滚规则外，以下为建议方案。沿用现有 Python、SQLAlchemy、MySQL、Redis、Qdrant 和独立蒸馏调用。保留 `MEMORY_ENABLED` 总开关、无锚点召回规则和现有引用白名单。第五阶段再优化主体检索与排序。第三阶段的真实模型对照可独立进行。
+[4A 架构](../../../agent-service/2026-12-14-foundation-architecture-directions.md#phase-4a) 与 [4B 设计范围](../../../agent-service/2026-12-14-foundation-architecture-directions.md#phase-4b) 已确认。并发与一致性仅做五项 P0。本次完成前三项，显式保存和召回校验留待后续。沿用现有 Python、SQLAlchemy、MySQL、Redis、Qdrant 和独立蒸馏调用。保留 `MEMORY_ENABLED` 总开关、无锚点召回规则和现有引用白名单。第五阶段再优化主体检索与排序。第三阶段的真实模型对照可独立进行。
 
 ## 从一次回滚看清三个状态
 
@@ -45,9 +45,11 @@
 
 ## 4A · 先选当前分支，再取上限
 
+**方案三已实现。** 同一会话内分叉，沿快照父链动态计算资格。回滚不新建会话，不维护 `memory_eligible`。候选分页与实际蒸馏名额分开控制。
+
 从 [ConversationRepo](../../../agent-service/app/store/conversation_repo.py) 读 `_active_turn_nos → load_turns → idle_conversations_for_distill → load_undistilled_turns`。回滚没有修改旧流水的 `status`。因此 `ACTIVE` 只能说明流水状态，判断分支要沿 `parent_turn_no` 回溯。
 
-**第一条失败测试**　[test_persistence.py](../../../agent-service/tests/test_persistence.py) 的 `test_load_turns_follows_head_lineage` 已经构造了这两次 fork。复用它的准备步骤，在第 5 轮已提交、第二次回滚之前加以下断言即可定位问题。这里给出拟加的测试片段，尚未修改测试文件。
+**第一条失败测试**　[test_persistence.py](../../../agent-service/tests/test_persistence.py) 的 `test_load_turns_follows_head_lineage` 已经构造了这两次 fork。复用它的准备步骤，在第 5 轮已提交、第二次回滚之前加以下断言即可定位问题。回归断言如下。
 
 ```python
 batch = await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid, limit=2)
@@ -56,33 +58,58 @@ await repo.mark_turns_distilled([t.id for t in batch])
 assert await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid) == []
 ```
 
-- [ ] 第二次回滚生成 6 后断言只读 2、3。再查询原始流水，确认两次 fork 都没有插入问答，切换分支没有修改 2、3 的消费标记。
-- [ ] 提取可共享的祖先回溯逻辑，传入现有数据库会话，按用户、项目、会话限定快照和流水。无快照的迁移前会话保留历史兼容路径。有快照但父链断裂或成环时，后台跳过并计数，禁止扩大至全量历史。
-- [ ] 取材顺序为当前链 → 有问答流水 → `ACTIVE` 且 `memory_distilled_at IS NULL` → 排除纯导航 `NAVIGATE` → 轮号升序 → 上限。保留澄清和降级上下文，是否能产出事实由 4B 决定。检查 `load_recent_messages` 的坏快照回退也按当前链取最近窗口，防止通过历史重建绕过筛选。
-- [ ] 后台先按数据库时间筛空闲候选，按稳定顺序分批检查祖先链，合格后才计入会话上限。可按 `(updated_at, id)` 翻页，批量读取父指针，满额或候选耗尽时停止。保留 30 分钟空闲、7 天扫描保护、最多 10 个会话和每批 30 轮的默认值。建议把最后活动时间改用会话更新时间，覆盖 fork。7 天保护仍检查当前线最新待处理问答，避免刚回滚就批量处理很久以前的内容。
-- [ ] 保留默认不足 2 轮时不调用模型的行为。要标记“已跳过”也须通过 4B 的复核。旧分支、非 ACTIVE 流水和纯导航均不计入阈值。会话只剩旧分支待处理时，第二次扫描应没有该会话。同步更新 `test_idle_scan_query_works_on_real_mysql`，模拟空闲时同时调整会话和流水的时间。
+- [x] 第二次回滚生成 6 后断言只读 2、3。再查询原始流水，确认两次 fork 都没有插入问答，切换分支没有修改 2、3 的消费标记。
+- [x] 提取可共享的祖先回溯逻辑，传入现有数据库会话，按用户、项目、会话限定快照和流水。无快照的迁移前会话保留历史兼容路径。有快照但父链断裂或成环时，后台跳过并计数，禁止扩大至全量历史。
+- [x] 取材顺序为当前链 → 有问答流水 → `ACTIVE` 且 `memory_distilled_at IS NULL` → 排除纯导航 `NAVIGATE` → 轮号升序 → 上限。保留澄清和降级上下文，是否能产出事实由 4B 决定。检查 `load_recent_messages` 的坏快照回退也按当前链取最近窗口，防止通过历史重建绕过筛选。
+- [x] 后台先按数据库时间筛空闲候选，按稳定顺序分批检查祖先链，合格后才计入会话上限。按 `(updated_at, id)` 翻页，批量读取父指针，满额或候选耗尽时停止。保留 30 分钟空闲、7 天扫描保护、最多 10 个会话和每批 30 轮的默认值。最后活动时间使用会话更新时间，覆盖 fork。取批次时再次检查空闲时间，避免排队期间用户恢复活动。7 天保护仍检查当前线最新待处理问答，避免刚回滚就批量处理很久以前的内容。
+- [x] 保留默认不足 2 轮时不调用模型的行为。要标记“已跳过”也须通过 4B 的复核。旧分支、非 ACTIVE 流水和纯导航均不计入阈值。会话只剩旧分支待处理时，第二次扫描应没有该会话。同步更新 `test_idle_scan_query_works_on_real_mysql`，模拟空闲时同时调整会话和流水的时间。
 
 **容易漏的测试**　让前 10 个空闲会话都只剩旧分支未处理，第 11 个有两轮合格问答。需要在本次扫描选到第 11 个。只在 `_distill_session` 里过滤一次，虽然能让错误输入消失，却会使后面的会话一直排不上。
 
 <a id="b"></a>
 
-## 4B · 每条草稿绑定一轮，整批短事务提交
+## 4B · 先提取候选，再校验来源与整合
 
-修改 [distiller.py](../../../agent-service/app/core/distiller.py) 的提示词、解析器与 `_distill_session`，配合 [memory_repo.py](../../../agent-service/app/store/memory_repo.py) 和会话仓库。继续一次给模型多轮上下文，要求它给每条草稿选一轮能独立支持结论的问答。首版不做多轮证据拼接。
+### 1. 只提取用户偏好和高价值技术结论
+
+- [x] [蒸馏器](../../../agent-service/app/core/distiller.py) 调用独立的[提示词与解析器](../../../agent-service/app/core/memory_extraction.py)。对 4A 选出的用户问题与助手回答保留真实轮号。任务状态、工具正文、画布、焦点不作为独立提取对象。保留每批最多 3 条、每条最多 120 字，允许没有值得保存的内容。
+- [x] 复用 [MemoryType](../../../agent-service/app/models/memory.py) 的 `PREFERENCE` 与 `FACT`。暂停自动生成 `OPEN_QUESTION`，保留历史行。同步检查渲染标签，避免把偏好显示为“未决”。不增加独立任务、情景、经验归纳、程序性记忆或会话摘要模块。
+- [x] 自动提取保留 4A 的最小轮数规则。显式保存沿用已有入口，共用校验留到 4C。
+
+以下示例要求能在对应轮找到完整原句。用户、项目、会话、图版本与信任级别由后端绑定。
 
 ```json
-{"memories":[{"type":"FACT","text":"回调入口是 PayNotifyController","sourceTurnNo":1,"subjectUids":["com.x.PayNotifyController"],"confidence":0.9}]}
+{"memories":[
+  {"type":"PREFERENCE","text":"以后讲解代码时先展示调用链","sourceTurnNo":1,"subjectUids":[]},
+  {"type":"FACT","text":"库存异常被捕获后未向事务代理抛出，导致本地事务未按预期回滚。","sourceTurnNo":5,"subjectUids":["com.x.OrderService"]}
+]}
 ```
 
-- [ ] 构造 `turn_no → (本轮展示的证据, graph_rev, outcome)` 映射。轮号必须是本批真实整数，排除布尔、缺失、fork 和批外轮号。用户、项目、会话、版本均由后端填写。每轮最多展示 30 个 UID，只允许从本轮实际展示且存在于 `evidence_json` 的 UID 取材。混入一个外轮 UID 就拒绝整条，禁止过滤后把原句照写。
-- [ ] 建议把 `FACT` 收紧为有主体、有正版本、来源结果为 `OK`。未决问题 `OPEN_QUESTION` 可以没有主体，仍须给来源轮。有主体时同样校验。保留每批最多 3 条、每条最多 120 字。同步调整 [test_distiller.py](../../../agent-service/tests/test_distiller.py) 里允许空主体 FACT 的样例。主体校验只能证明实体出现过，文本是否符合源码仍需抽样复核。
-- [ ] 合法空数组可结算。模型异常、坏 JSON 或非空但全部违规不标消费，记录原因并限制连续失败的重试频率。部分草稿违规时单独记拒绝原因，合法部分按一批提交。拒绝和数据库写失败要分开计数。
-- [ ] 模型调用前读出 `head_turn_no` 和本批流水 ID，调用期间释放数据库事务。返回后在一个新事务里锁住对应会话行，与 `_persist_round` 共用锁顺序。复核归属、head、来源集合及未消费标记。head 变化即放弃本批，下次按新分支重选。这样多一次普通追问也可能浪费一次推理，换来简单清晰的并发规则。
-- [ ] 抽出接收同一个 SQLAlchemy session 的记忆 upsert 和按 ID 标记方法。复核、写全部有效记忆、登记索引待办、标记本批消费必须一起提交。校验标记行数，任一写失败则全部回滚。不能循环调用各自开事务的 `MemoryService.remember`。用两条均能通过新校验的草稿做第二条写失败测试，避免在解析时就丢了第二条。
-- [ ] 事务提交后沿用现有向量化、写点和容量清理。让索引操作返回明确的成功或失败，成功才确认对应待办，失败保留待办。4B 同步加待办表，4D 补上后台重试和对账。
-- [ ] Redis 锁继续减少重复调用，释放时使用持有者令牌比较并删除。锁过期后第二个 worker 同时返回，数据库复核仍只允许一个提交。测试模型等待期间发生 rollback、第二条写失败、批次重复提交和空列表。
+### 2. 保留来源索引，不复制证据正文
 
-**同文合并规则**　沿用 `(user_id, project_id, scope, type, text_hash)` 唯一键。旧版本不能覆盖新版本。同版优先显式来源，受保护的行冲突时保持原样并记录原因。接受替换时把主体、来源会话与轮号、版本、信任和置信度一起更新。新版自动结论不得沿用旧版的显式确认。相同主体的“会扣库存”和“不会扣库存”保留两条，不引入自动语义合并。
+- [x] 两类均校验来源在当前批次内且属于同一用户、项目和会话。拒绝缺失、布尔、fork、批外轮号。复用 `source_conversation_id` 和 `source_turn_no`。多轮讨论可帮助理解，首版要求能定位一轮独立支持该结论的记录。多轮联合来源的存储方式待评估，不能用批次最大轮号或最大版本代替。
+- [x] 偏好依据用户明确的持续性表达。仅助手承诺、一次性指令均跳过。无需图版本和实体证据。测试“以后先给调用链”可保存、“这次只看源码”不覆盖。
+- [x] 技术结论须有复用价值且已核实。保留来源轮的有效 `graph_rev`，要求至少一个可见实体，逐个核验 `subject_uids ⊆ 该轮 evidence_json`。不取多轮并集。UID 合法仅说明实体出现过，无法证明因果关系或修复已验证。缺少支持时放弃该断言。长期记忆不保存完整工具结果或源码，不授予引用资格。
+
+### 3. 先用确定性规则整合
+
+| 关系 | 用户偏好 | 技术结论 |
+| --- | --- | --- |
+| 新增 | 记录明确的长期偏好和适用范围 | 记录已确认的根因及有依据的解决办法 |
+| 重复 | 相同内容复用，保留可信来源 | 先核对版本和主体，再决定复用 |
+| 补充 | 兼容要求可独立保留 | 保留可独立追溯的补充结论 |
+| 冲突 | 同一作用域和类别下按用户实际表达顺序判断，明确替代时旧项标 `superseded` | 旧版本不覆盖新版本。同版矛盾不能靠相似度或写入时间裁决，已识别的冲突暂停采用并重新查证 |
+
+- [x] 沿用 [记忆仓库](../../../agent-service/app/store/memory_repo.py) 的文本哈希唯一键。接受替换时，主体、来源、版本、信任、置信度一起更新，避免沿用旧的显式确认。类别字段形态和自动识别近义冲突的方式不在本次定案范围。不新增 LLM 合并调用。
+- [x] 对照 [AWS 偏好提取与整合](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/user-preference-memory-strategy.html) 和 [Codex 提取规则](https://github.com/openai/codex/blob/main/codex-rs/memories/write/templates/memories/stage_one_system.md)，在 [提取测试](../../../agent-service/tests/test_memory_extraction.py)、[整合测试](../../../agent-service/tests/test_memory_merge.py) 和[蒸馏测试](../../../agent-service/tests/test_distiller.py) 固定新旧偏好、同文异主体、错误归轮和合法空数组等案例。
+
+### 4. P0 提交复核与原子写入
+
+[DistillationRepo](../../../agent-service/app/store/distillation_repo.py) 将读取和提交分开。`read_batch` 返回 head 和流水，`commit_batch` 重读并比较有序流水 ID。提交后仅同步仍有效的行，并尝试删除已失效的向量。
+
+- [x] 模型调用前读取 head 和本批流水 ID，模型执行期间不持有数据库事务。返回后开启短事务，按 `_persist_round` 的顺序锁会话行，复核归属、head、来源集合和未消费状态。任何变化都放弃本批。即使 head 不变，已被其他任务消费的流水也不能重复提交。
+- [x] 复核、全部有效记忆写入和标记本批消费共用同一 SQLAlchemy session 和事务。核对标记行数，任一写失败或行数不符则全部回滚。不能循环调用各自提交的 `MemoryService.remember`。合法空数组与不足轮数的跳过也要复核。模型异常、坏 JSON 和非空但全部无效的输出不标消费。
+- [x] 提交后沿用现有向量化、写点和容量清理。向量失败不撤销数据库提交。本期不新增同步任务表或补偿流程。
 
 <a id="c"></a>
 
@@ -92,8 +119,8 @@ assert await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid) == []
 
 **建议选择同一 MySQL 事务内保存。** 先提交问答、再单独写记忆改动较小，但中间崩溃会丢失请求，并且历史里没有最终确认。现有 [app/main.py](../../../agent-service/app/main.py) 已让两个仓库共用 Database，可以复用 4B 的事务内 upsert。两个仓库仍须显式传递同一个 session。
 
-1. [ ] `explicit_draft` 继续负责触发词、正文和主体选择。正常及模板路径只生成待保存草稿，暂存于 [TurnArtifacts](../../../agent-service/app/models/context.py)，不猜轮号、不执行外部写入、不追加确认。没有证据或匹配主体时不写。模板降级时只接受用户明确给出的正文，不从降级模板自动生成事实。
-2. [ ] `_persist_round` 锁会话并发号后，以真实轮号和本轮实际落库的证据、版本验证草稿。建议用数据库保存点隔离可恢复的记忆写入错误。记忆与索引待办成功后，在准备持久化的副本上追加确认，**再构建** `answer_message`、`transcript_json` 和快照。现有 `build_turn_payload` 在发号前执行，需调整顺序。文案由 core 生成，store 只处理模型和事务。
+1. [ ] `explicit_draft` 继续负责触发词、正文和主体选择。正常及模板路径只生成待保存草稿，暂存于 [TurnArtifacts](../../../agent-service/app/models/context.py)，不猜轮号、不执行外部写入、不追加确认。偏好依据用户原话，技术结论按 4B 校验来源。模板降级时只接受用户明确给出的正文，不从降级模板自动生成事实。
+2. [ ] `_persist_round` 锁会话并发号后，以真实轮号和本轮实际落库的证据、版本验证草稿。建议用数据库保存点隔离可恢复的记忆写入错误。记忆行写入成功后，在准备持久化的副本上追加确认，**再构建** `answer_message`、`transcript_json` 和快照。现有 `build_turn_payload` 在发号前执行，需调整顺序。文案由 core 生成，store 只处理模型和事务。
 3. [ ] 外层提交成功后才把最终文本同步给返回体和 Redis。普通与 SSE 共用一次结算，SSE 只发一帧最终回答。保存点内可恢复的错误只取消记忆，正常保存问答。连接失效、死锁导致整个事务失败时，保留无确认的原回答并置 `persistFailed`。提交结果未知时不宣称成功，不自动重放整轮。
 4. [ ] “已记住”表示 MySQL 已保存。索引稍后可用，延迟不撤销确认。Redis 回填失败也不撤销提交。提交前取消不留半轮，提交后断连不补写第二份。记忆关闭、无触发或写入动作被忽略时不显示成功。
 
@@ -101,30 +128,21 @@ assert await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid) == []
 
 <a id="d"></a>
 
-## 4D · 版本失效与索引补偿
+## 4D · P0 召回时批量核验 MySQL
 
-**先拦截错误召回，再开启自动失效。** [MemoryService.recall](../../../agent-service/app/core/memory.py) 目前从向量 payload 直接构造命中。只要删点失败，就可能继续使用旧信息。
+- [ ] [MemoryService.recall](../../../agent-service/app/core/memory.py) 只把向量返回的 ID 和排名作为候选。一次批量查询 MySQL，限定用户、项目、有效状态和到期时间。已知当前图版本时过滤版本不符的 FACT，偏好不受图版本影响。
+- [ ] 按原排名用数据库正文组装命中。缺失、失效或越权行不注入、不计使用次数。查库失败退回空记忆。记忆关闭或无命中时保持原提示词。
+- [ ] 模拟删点失败后向量仍为 active、MySQL 已 stale。验证提示词与 `mark_used` 都没有该 ID。另测跨租户、过期、文本更新、查库失败及偏好无版本。
 
-| 工作 | 建议做法 | 故障验收 |
-| --- | --- | --- |
-| 召回校验 | 按候选 ID 一次批量查 MySQL，验证用户、项目、状态、有效期和 FACT 版本。按原顺序用数据库正文组装命中，仅对保留项 `mark_used`。查库失败退回空记忆 | 向量仍标 active，但数据库已 stale、expired、缺行或归属不同。提示词和使用次数均不变 |
-| 确认版本 | 用现有 [JavaClient.describe_status](../../../agent-service/app/tools/java_client.py) 读取项目状态。以索引触发作为检查时机，并在后台按有活跃记忆的项目限量补扫。核对项目一致、分析完成、版本为正。不要直接采用 `POST /internal/index` 的请求值或两个索引任务的完成顺序 | 分析未完成、版本为 0、重复触发、事件丢失或逆序到达。不能错误失效新版 |
-| 更新版本 | 建议按项目持久化已确认版本，单调推进。写入与失效共享版本判断。只将低于确认版本的 active FACT 置 stale 并登记删点。更新带上项目、状态和版本条件。未决问题不跟随图版本失效 | 先确认 8，再收到 7。旧 rev=3 积压草稿不能插入或复活，8 仍可用。9 的新事实不被 8 的任务删除 |
-| 索引补偿 | 复用 [point_id](../../../agent-service/app/tools/memory_store.py) 和同一个后台扫描循环。按记忆 ID 读取最新状态，active 写点，失效或淘汰删点。失败退避重试，达到上限保留待排查记录，禁止重新调用蒸馏模型 | 写点超时后重启，恢复后只有一个点。删点失败不泄漏。旧删点与新版复活交错时，最终点与 MySQL 一致 |
-
-**为什么要核实版本**　[图写入实现](../../../ArchMind/src/main/java/com/example/archmind/dao/neo4j/CodeGraphNeo4jWriter.java) 把重建与版本递增放在同一事务，[版本读取实现](../../../ArchMind/src/main/java/com/example/archmind/service/impl/GraphRevServiceImpl.java) 在读取失败时也会返回 0。首次启用先为已有项目确认版本。尚未确认或确认已超出约定的新鲜度时，暂不注入 FACT，保留可用的未决问题。后台检查存在延迟，验收时分别记录图生效到确认、确认到清理完成的时间。
-
-**最小迁移建议**　4B 随 [ORM](../../../agent-service/app/store/orm.py) 增加索引待办表，按 `memory_id` 唯一，记录变更序号、尝试次数和下次执行时间。4C 共用。4D 再增加项目版本记录。同步编写 [Alembic 迁移](../../../agent-service/alembic/versions)，先在隔离库验证。具体约束如下。
-
-- 任何影响向量的变更与待办同事务写入。后台按变更序号条件确认完成。执行中版本变化时保留新任务并重新对账。批量淘汰、到期也走同一路径。项目删除要清理版本记录与遗留向量，未完成的旧任务不能重新创建已删数据。
-- 已有行分批核验，避免全库一次性重新向量化。历史来源无法验证时记录数量，保留原始行，禁止用最后一轮补造来源。跨用户、跨项目同文分别处理。回滚本身不触发索引删除。
-- 若执行端崩溃导致旧请求迟到，依靠定期对账修复差异。对照 MySQL 的状态校验始终保留。记录不含正文的拒绝原因、分支变化次数、批次回滚数、待办积压和最老待办年龄。
+**范围限制。** 沿用现有 Redis 锁、数据库唯一键和向量写入方式。暂缓锁持有者校验、唯一键冲突专项重试、Outbox、后台补偿与对账。本期不建设独立的版本同步服务。MySQL 校验不能自动补齐缺失向量或发现尚未确认的图版本变化。
 
 ## 如何验收
 
-**本次基线**　2026-12-20，Python 3.12.5。现有八个测试文件共 69 项通过，22 项 MySQL 用例跳过，2 条测试客户端弃用警告。只证明现有受控路径通过。新场景尚未写成回归测试，真实 MySQL 的锁、保存点、扫描 SQL 和真实向量服务均待实施后验证。
+**改造前基线**　2026-12-20，Python 3.12.5。现有八个测试文件共 69 项通过，22 项 MySQL 用例跳过，2 条测试客户端弃用警告。只证明现有受控路径通过。当时未验证新增场景。
 
-在 PowerShell 运行同一组测试。环境变量只在此段临时修改。
+**2026-12-21 复验。** 在隔离 MySQL 8.0.43 执行 Alembic 迁移至 head 后，服务全套测试 607 项通过，7 项 Java 契约测试跳过，2 条测试客户端依赖弃用警告。随后补充等待期间恢复活动、同批偏好替代与来源归属用例，最终以下七个文件共 104 项通过。两次结果有重叠。模型、Redis 与向量服务使用替身，未做真实模型或 Qdrant 联调。
+
+PowerShell 离线复验如下。验证 InnoDB 时，先将 `AGENT_MYSQL_*` 指向已迁移的独立测试库，再将下方 `AGENT_TEST_MYSQL` 设为 `1`。
 
 ```powershell
 Push-Location 'D:\ArchMind\ArchMind\agent-service'
@@ -135,8 +153,8 @@ try {
     $env:AGENT_TEST_MYSQL = '0'
     $cases = @(
         'tests/test_distiller.py', 'tests/test_memory.py', 'tests/test_memory_repo.py',
-        'tests/test_persistence.py', 'tests/test_agent_loop.py',
-        'tests/test_turn_endpoints.py', 'tests/test_ask_stream.py', 'tests/test_conversations.py'
+        'tests/test_persistence.py', 'tests/test_distill_selection.py',
+        'tests/test_memory_extraction.py', 'tests/test_memory_merge.py'
     )
     .venv/Scripts/python.exe -B -m pytest -q -p no:cacheprovider @cases --tb=short -rs
 } finally {
@@ -148,7 +166,7 @@ try {
 
 **实施后的检查点**
 
-1. 4A、4B 在隔离 MySQL 运行分叉、限额、事务失败和双 worker 用例。用 `asyncio.Event` 控制模型停在返回前，先完成回滚再放行。检查新写记忆数和旧分支新增消费标记都为 0。反转顺序，让蒸馏先提交，回滚后显式与自动记忆都仍有效。
-2. 4C 在同一数据集分别走普通、SSE、正常和模板路径。写入成功的每条记忆都能按用户、项目、会话、轮号找到唯一问答，主体属于那一轮证据。提交失败时成功确认数为 0。
-3. 4D 在隔离 Qdrant 验证断网、恢复、任务重放与跨租户隔离。先观察失败期间无旧事实进入提示词，再核对恢复后的实际点、数据库和待办数。已有 [记忆评测脚本](../../../agent-service/scripts/eval/run_memory_eval.py) 用于检查召回回归，不能替代提取验收。
-4. 启用前另取带人工标注的多轮样本，核对事实文本、来源轮、漏提与冲突。统计每批模型调用数、写入成功数和失败原因。真实质量和成本以样本结果为准。回退时先关闭记忆开关，保留数据和待办，不回滚已提交问答。
+1. 4A、4B 在隔离 MySQL 运行分叉、限额、事务失败和重复提交用例。用 `asyncio.Event` 控制模型停在返回前，先完成回滚再放行。检查新写记忆数和旧分支新增消费标记都为 0。另测 head 不变但流水已消费时拒绝重复提交。反转顺序，让蒸馏先提交，回滚后显式与自动记忆都仍有效。
+2. 4C 在同一数据集分别走普通、SSE、正常和模板路径。写入成功的每条记忆都能按用户、项目、会话、轮号找到唯一问答，技术主体属于来源轮证据，偏好可以在无工具调用时保存。提交失败时成功确认数为 0。
+3. 4D 用受控候选和隔离 Qdrant 分别验证失效残留与跨租户隔离。核对最终提示词和使用计数。已有 [记忆评测脚本](../../../agent-service/scripts/eval/run_memory_eval.py) 用于检查召回回归，不能替代提取验收。
+4. 启用前另取带人工标注的多轮样本，核对事实文本、来源轮、漏提与冲突。统计每批模型调用数、写入成功数和失败原因。真实质量和成本以样本结果为准。回退时先关闭记忆开关，保留已写数据，不回滚已提交问答。

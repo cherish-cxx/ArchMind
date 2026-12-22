@@ -29,6 +29,7 @@ from app.models.memory import (
     normalize_text,
 )
 from app.store.memory_repo import MemoryRepo
+from app.store.orm import Memory
 from app.tools.embed_client import EmbedClient, EmbedError
 from app.tools.memory_store import MemoryStore, point_id
 
@@ -254,6 +255,16 @@ class MemoryService:
         if action != "ignored":
             await self._index(row)
         return row, action
+
+    async def sync_distilled(self, rows: list[Memory], invalidated_ids: set[int]) -> None:
+        """仅在整批提交后同步向量，避免把已回滚或已替代的草稿写进索引。"""
+        if invalidated_ids:
+            await self._drop_points(sorted(invalidated_ids))
+        for row in rows:
+            try:
+                await self._index(row)
+            except Exception:
+                logger.warning("记忆 %s 已提交，索引异常", row.id, exc_info=True)
 
     async def _index(self, row) -> None:
         try:

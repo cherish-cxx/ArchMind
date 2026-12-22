@@ -304,6 +304,11 @@ async def test_load_turns_follows_head_lineage(repo):
     turns = await repo.load_turns(_USER_ID, _PROJECT_ID, cid)
     assert [t.turn_no for t in turns] == [1, 5]     # 活跃线：1 → fork 4 → 5
 
+    batch = await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid, limit=2)
+    assert [t.turn_no for t in batch] == [1, 5]
+    assert await repo.mark_turns_distilled([t.id for t in batch]) == 2
+    assert await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid) == []
+
     # 旧分支流水仍在库（没删、没改 status）
     from sqlalchemy import select
     async with repo._db.session() as s:
@@ -316,6 +321,8 @@ async def test_load_turns_follows_head_lineage(repo):
     await repo.rollback_to(_USER_ID, _PROJECT_ID, cid, 3)
     turns = await repo.load_turns(_USER_ID, _PROJECT_ID, cid)
     assert [t.turn_no for t in turns] == [1, 2, 3]
+    batch = await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid)
+    assert [t.turn_no for t in batch] == [2, 3]
 
 
 async def test_load_stale_redis_refreshes_from_mysql(repo):
