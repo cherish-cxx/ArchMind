@@ -249,6 +249,12 @@ async def test_idle_scan_query_works_on_real_mysql():
                     {"cid": cid},
                 )
 
+                await s.execute(
+                    text("UPDATE agent_conversation SET updated_at = NOW(3) "
+                         "- INTERVAL 31 MINUTE WHERE id = :cid"),
+                    {"cid": cid},
+                )
+
         hits = await repo.idle_conversations_for_distill(30, limit=50)
         assert any(h[0] == cid for h in hits)
     finally:

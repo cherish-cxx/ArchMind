@@ -1,30 +1,21 @@
-"""记忆仓库（R5 阶段 0）。
-
-**这里只做数据库的事**：不生成记忆、不调 LLM、不碰 Qdrant。
-"这条记忆能不能写"（subject ⊆ evidence）在写入方；"状态变了索引怎么同步"
-在调用方。仓库只保证三件事：
-
-1. 同样的文本不会长出第二行（唯一键 + 合并）；
-2. 失效只改 `status`，不删行（审计 / 复活 / 评测）；
-3. 复活只发生在 `stale` 且新版本不旧于旧版本时。
-
-并发写的兜底是 `uk_memory_dedup`：两个会话同时蒸出同一条事实时，后写的那条
-撞唯一键报错 —— 阶段 0 不自动重试，由调用方决定（重试一次即变成合并）。
-"""
+"""记忆仓库。调用方决定事务范围，向量增删始终在提交后执行。"""
 
 import logging
+import re
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.memory import (
     MemoryDraft,
     MemoryStatus,
     MemoryTrust,
     MemoryType,
+    hash_text,
     normalize_text,
 )
 from app.store.db import Database
-from app.store.orm import Memory
+from app.store.orm import Memory, Turn
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +24,7 @@ def decide_merge(status: str | None, existing_rev: int, draft_rev: int) -> str:
     """命中已有行时怎么办。
 
     - 没命中 → `insert`
-    - `active` → `update`（刷新文本、证据、置信度）
+    - `active` 且版本未倒退 → `update`（刷新文本、证据、置信度）
     - `stale` 且新 rev **更高** → `revive`
     - 其余（`expired` / `rejected` / `superseded`）→ `ignore`
 
@@ -43,7 +34,7 @@ def decide_merge(status: str | None, existing_rev: int, draft_rev: int) -> str:
     """
     if status is None:
         return "insert"
-    if status == MemoryStatus.ACTIVE:
+    if status == MemoryStatus.ACTIVE and draft_rev >= existing_rev:
         return "update"
     if status == MemoryStatus.STALE and draft_rev > existing_rev:
         return "revive"
@@ -62,63 +53,94 @@ class MemoryRepo:
     async def upsert(
         self, user_id: int, project_id: int, draft: MemoryDraft
     ) -> tuple[Memory, str]:
-        """写入一条记忆，返回 `(行, 动作)`，动作为 `inserted/updated/revived/ignored`。
-
-        用 `SELECT ... FOR UPDATE` 锁住去重键对应的行：并发下两个写入方
-        至少有一个会因为唯一键失败，而不是双双插入。
-        """
-        # 打开数据库会话
+        """原单条写入口仅按同文合并，保留显式记忆的现有事务边界。"""
         async with self._db.session() as s:
-            #开启一个事务
             async with s.begin():
-                # 查询去重键对应的行
-                row = (await s.execute(
-                    select(Memory)
-                    .where(
-                        Memory.user_id == user_id,
-                        Memory.project_id == project_id,
-                        Memory.scope == draft.scope.value,
-                        Memory.type == draft.type.value,
-                        Memory.text_hash == draft.text_hash,
-                    )
-                    .with_for_update()
-                )).scalar_one_or_none()
-                # 判断本次动作 入参为已有行的状态、已有行的版本号、本次的版本号
-                action = decide_merge(
-                    row.status if row else None, #A if 条件 else B---条件成立取A，否则取B，row存在时为真，没查到时row是None
-                    row.graph_rev if row else 0,
-                    draft.graph_rev,
+                return await self.upsert_in_session(
+                    s, user_id, project_id, draft, merge_related=False
                 )
 
-                if action == "insert":
-                    row = Memory(
-                        user_id=user_id,
-                        project_id=project_id,
-                        scope=draft.scope.value,
-                        type=draft.type.value,
-                        text=normalize_text(draft.text),
-                        text_hash=draft.text_hash,
-                        primary_subject_uid=draft.primary_subject_uid,
-                        subject_uids=list(draft.subject_uids),
-                        graph_rev=draft.graph_rev,
-                        confidence=draft.confidence,
-                        trust=draft.trust.value,
-                        status=MemoryStatus.ACTIVE.value,
-                        source_conversation_id=draft.source_conversation_id,
-                        source_turn_no=draft.source_turn_no,
-                        expires_at=draft.expires_at,
-                    )
-                    s.add(row)
-                elif action == "update":
-                    _apply(row, draft, revive=False)
-                elif action == "revive":
-                    _apply(row, draft, revive=True)
-                else:
-                    return row, "ignored"
+    @staticmethod
+    async def upsert_in_session(
+        s: AsyncSession, user_id: int, project_id: int, draft: MemoryDraft, *,
+        invalidated_ids: set[int] | None = None, merge_related: bool = True,
+    ) -> tuple[Memory, str]:
+        """不提交事务。失效 ID 只在外层提交成功后才可用于清理向量。"""
+        scoped = select(Memory).where(
+            Memory.user_id == user_id, Memory.project_id == project_id,
+            Memory.scope == draft.scope.value, Memory.type == draft.type.value,
+        )
+        row = (await s.execute(
+            scoped.where(Memory.text_hash == draft.text_hash).with_for_update()
+        )).scalar_one_or_none()
 
-                await s.flush()
+        action = decide_merge(
+            row.status if row else None, row.graph_rev if row else 0, draft.graph_rev
+        )
+        pref = draft.type == MemoryType.PREFERENCE
+        if row is not None:
+            # 用户可以改回之前的偏好，复用原唯一键。下方先核对真实表达顺序。
+            if pref and merge_related and row.status == MemoryStatus.SUPERSEDED:
+                action = "revive"
+            if action == "ignore" or not _compatible(row, draft):
+                return row, "ignored"
 
-        return row, ("inserted" if action == "insert" else action + "d")
+        replaced = []
+        conflicts = []
+        if merge_related and pref:
+            slot = _preference_slot(draft.text)
+            if slot:
+                options = (await s.execute(
+                    scoped.where(Memory.status == MemoryStatus.ACTIVE).with_for_update()
+                )).scalars()
+                replaced = [
+                    old for old in options
+                    if old is not row and _preference_slot(old.text) == slot
+                ]
+            prior = [*replaced, *([row] if row is not None else [])]
+            if prior and not await _is_latest(s, user_id, project_id, draft, prior):
+                return prior[0], "ignored"
+        elif merge_related and draft.type == MemoryType.FACT and draft.subject_uids:
+            opposites = _opposite_hashes(draft.text)
+            if opposites:
+                options = (await s.execute(
+                    scoped.where(
+                        Memory.graph_rev == draft.graph_rev,
+                        Memory.status == MemoryStatus.ACTIVE,
+                        Memory.text_hash.in_(opposites),
+                    ).with_for_update()
+                )).scalars()
+                conflicts = [
+                    old for old in options
+                    if set(old.subject_uids or ()) == set(draft.subject_uids)
+                ]
+
+        if row is None:
+            row = Memory(
+                user_id=user_id, project_id=project_id, scope=draft.scope.value,
+                type=draft.type.value, text_hash=draft.text_hash,
+            )
+            s.add(row)
+        _apply(row, draft)
+        if conflicts:
+            # 同版本、同主体、相反断言需要重新查证。两边都暂停，保留审计。
+            for fact in [row, *conflicts]:
+                fact.status = MemoryStatus.STALE.value
+        await s.flush()
+        for old in replaced:
+            old.status = MemoryStatus.SUPERSEDED.value
+            old.superseded_by = row.id
+        if replaced:
+            await s.flush()
+        if invalidated_ids is not None:
+            invalidated_ids.update(old.id for old in replaced + conflicts)
+            if conflicts:
+                invalidated_ids.add(row.id)
+            else:
+                invalidated_ids.discard(row.id)
+        if conflicts:
+            return row, "ignored"
+        return row, {"insert": "inserted", "update": "updated", "revive": "revived"}[action]
 
     async def mark_stale(self, project_id: int, current_rev: int) -> list[int]:
         """重新分析后：旧 rev 的事实置 `stale`，行保留。**返回被置 stale 的 id**。
@@ -126,7 +148,7 @@ class MemoryRepo:
         同 `expire_capacity`：Qdrant 的 payload 还是 `active`，调用方必须删点，
         否则过滤条件会把已经失效的记忆继续召回。
 
-        只动 `FACT` —— 未决问题不一定绑图，偏好/纠正（v1 不写）更不该跟着 rev 走。
+        只动 `FACT` —— 未决问题不一定绑图，偏好/纠正更不该跟着 rev 走。
         """
         async with self._db.session() as s:
             async with s.begin():
@@ -281,17 +303,78 @@ class MemoryRepo:
             return list((await s.execute(stmt)).scalars().all())
 
 
-def _apply(row: Memory, draft: MemoryDraft, *, revive: bool) -> None:
-    """把 draft 的内容写到已有行上。`graph_rev` 跟随新证据，不是保留旧值。"""
+def _compatible(row: Memory, draft: MemoryDraft) -> bool:
+    if set(row.subject_uids or ()) != set(draft.subject_uids):
+        return False
+    if row.source_turn_no is not None and draft.source_turn_no is None:
+        return False
+    return not (
+        row.graph_rev == draft.graph_rev
+        and row.trust == MemoryTrust.EXPLICIT
+        and draft.trust != MemoryTrust.EXPLICIT
+    )
+
+
+def _apply(row: Memory, draft: MemoryDraft) -> None:
+    # 不能只换版本或主体，否则会出现“新版蒸馏、旧版用户确认”的混合来源。
     row.text = normalize_text(draft.text)
     row.subject_uids = list(draft.subject_uids)
     row.primary_subject_uid = draft.primary_subject_uid
     row.graph_rev = draft.graph_rev
     row.confidence = draft.confidence
-    # 信任级别只升不降：一条用户确认过的记忆，不该被后来的蒸馏降级
-    if draft.trust == MemoryTrust.EXPLICIT:
-        row.trust = MemoryTrust.EXPLICIT.value
-    if draft.expires_at is not None:
-        row.expires_at = draft.expires_at
-    if revive:
-        row.status = MemoryStatus.ACTIVE.value
+    row.trust = draft.trust.value
+    row.source_conversation_id = draft.source_conversation_id
+    row.source_turn_no = draft.source_turn_no
+    row.expires_at = draft.expires_at
+    row.status = MemoryStatus.ACTIVE.value
+    row.superseded_by = None
+
+
+def _preference_slot(text: str) -> str | None:
+    """只替换单一、可确定的偏好类别。不同话题和补充说明宁可独立保留。"""
+    text = normalize_text(text).rstrip("。！.!")
+    if re.search(r"这次|本次|这轮|仅|如果|同时|另外|以及|并且", text):
+        return None
+    if re.fullmatch(
+        r"(?:以后|今后|往后|每次|默认|请|我|希望|喜欢|习惯|偏好|改为|改成|回答时|回复时|都|，| )*"
+        r"(?:用|使用|改用|改为)?(?:中文|英文|英语|汉语)(?:回答|回复|输出|讲解)?", text
+    ):
+        return "language"
+    if re.fullmatch(
+        r"(?:以后|今后|往后|每次|默认|请|我|希望|喜欢|习惯|偏好|改为|改成|讲解代码时|解释代码时|讲解时|都|，| )*"
+        r"(?:先|优先|直接|只|不再|不用|不要|不需要)(?:给我|给出|给|看|展示|显示|讲解|解释|查看)?"
+        r"(?:调用链|调用路径|源码|源代码)(?:，?(?:再|直接|不再|改为先)(?:看|讲解|展示|给)?(?:源码|调用链))?", text
+    ):
+        return "explanation_order"
+    return None
+
+
+async def _is_latest(
+    s: AsyncSession, user_id: int, project_id: int, draft: MemoryDraft, prior: list[Memory],
+) -> bool:
+    """不能以蒸馏时间判断哪一条偏好更晚。来源缺失时不替代。"""
+    new = (draft.source_conversation_id, draft.source_turn_no)
+    keys = {(old.source_conversation_id, old.source_turn_no) for old in prior}
+    if any(not cid or not no for cid, no in keys | {new}):
+        return False
+    if all(cid == new[0] for cid, _ in keys):
+        return all(new[1] > no for _, no in keys)
+    records = (await s.execute(
+        select(Turn.conversation_id, Turn.turn_no, Turn.created_at, Turn.id).where(
+            Turn.user_id == user_id, Turn.project_id == project_id,
+            tuple_(Turn.conversation_id, Turn.turn_no).in_(keys | {new}),
+        )
+    )).all()
+    order = {(cid, no): (created, tid) for cid, no, created, tid in records}
+    return new in order and all(k in order and order[new] > order[k] for k in keys)
+
+
+def _opposite_hashes(text: str) -> set[str]:
+    """只识别原文仅差一个否定词的明确矛盾，不通过词重叠率猜测语义。"""
+    pairs = re.finditer(r"(?<![不未没])不?(?:会|能|支持|触发|允许|包含|执行|调用|回滚|扣减)", text)
+    opposites = set()
+    for match in pairs:
+        i = match.start()
+        opposite = text[:i] + (text[i + 1:] if text[i] == "不" else "不" + text[i:])
+        opposites.add(hash_text(opposite))
+    return opposites

@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from app.config import INTERNAL_TOKEN_HEADER, settings
 from app.core.agent_loop import run_agent_turn
 from app.core.events import ANSWER, ERROR, START, STEP, sse_frame
-from app.core.llm import LLMClient
+from app.core.llm import LLMClient, LLMNotConfiguredError
 from app.core.memory import MemoryService
 from app.core.navigation import navigate as apply_navigation
 from app.core.retriever import Retriever
@@ -37,7 +37,7 @@ from app.models.protocol import (
 from app.models.response import AgentResponse, Meta
 from app.store.conversation_repo import RollbackError
 from app.store.conversation_store import ConversationStore
-from app.tools.java_client import JavaClient
+from app.tools.java_client import InternalAuthError, JavaClient
 
 
 # 新建一个子路由“收纳盒”，何止里所有接口自动带上前缀internal/agent，在接口文档中归类到agent分组
@@ -179,6 +179,19 @@ async def require_internal_token(
 
 # ==================== 主入口 ====================
 
+
+def _terminal_error(exc: Exception) -> dict[str, str]:
+    """只公开稳定原因，异常链可能包含响应正文或凭据。"""
+    if isinstance(exc, InternalAuthError):
+        reason, message = "InternalAuthError", "下游工具服务鉴权失败，请检查服务配置"
+    elif isinstance(exc, LLMNotConfiguredError):
+        reason, message = "LLMNotConfiguredError", "模型服务未配置"
+    else:
+        reason, message = "InternalError", "本轮回答失败，请重试"
+    logger.error("ask_failed reason=%s exception=%s", reason, type(exc).__name__)
+    return {"reason": reason, "message": message}
+
+
 """
 response_model = agentResponse返回结果自动校验格式，并生成接口文档
 dependencies=[Depends(require_internal_token)：进入这个接口函数之前，先执行这个依赖：
@@ -207,7 +220,10 @@ async def ask(
     执行一轮 Agent 回答：模型自己选工具、多次取数，最后用 answer 收口。
     LLM 不可用或预算耗尽时退回模板，不会直接崩掉整个请求。
     """
-    response = await run_agent_turn(ctx, req.message, java, llm, retriever, memory)
+    try:
+        response = await run_agent_turn(ctx, req.message, java, llm, retriever, memory)
+    except (InternalAuthError, LLMNotConfiguredError) as exc:
+        raise HTTPException(status_code=500, detail=_terminal_error(exc)) from None
     persisted = await store.commit_turn(ctx, req.user_id, req.project_id)
     if response.meta is not None:
         response.meta.persist_failed = not persisted
@@ -260,20 +276,16 @@ async def ask_stream(
             response.conversation_id = conversation_id
             queue.put_nowait((ANSWER, response.model_dump(mode="json", by_alias=True)))
         except asyncio.CancelledError:
-            # 客户端断开：**不落库**。ctx 只在内存里被改过，Redis 仍是本轮之前的状态。
+            # 提交前取消不提交半轮。已经完成的写入无法靠断连撤销。
             raise
         except Exception as e:  # noqa: BLE001 —— 流已经开始，只能把它变成一帧
-            logger.exception("流式问答失败 cid=%s", conversation_id)
-            queue.put_nowait((ERROR, {
-                "message": "本轮回答失败，请重试",
-                "reason": type(e).__name__,
-            }))
+            queue.put_nowait((ERROR, _terminal_error(e)))
         finally:
             queue.put_nowait(None)
 
-    task = asyncio.create_task(run())
-
     async def frames():
+        # 未开始消费的流没有 finally 执行机会，不能提前启动本轮任务。
+        task = asyncio.create_task(run())
         try:
             yield sse_frame(START, {"conversationId": conversation_id})
             while True:

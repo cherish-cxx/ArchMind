@@ -10,9 +10,11 @@
 失败策略：
 
 - 参数/起点错误抛 `ToolError`（结构化，可被循环回喂）；
-- `ToolTransportError` 原样向上抛 —— 循环把它变成一条 tool 消息；
+- 传输或响应契约错误原样向上抛，交给调用方决定重试或降级；
 - `InternalAuthError` 原样向上抛 —— 配置错误必须炸。
 """
+
+from dataclasses import dataclass
 
 from app.models.tool import ToolEnvelope
 from app.tools.args import normalize_args
@@ -21,21 +23,44 @@ from app.tools.java_client import JavaClient
 from app.tools.registry import TOOLS, ToolContext, ToolSpec, owner_of
 
 
-async def execute_tool(
+@dataclass(frozen=True)
+class PreparedTool:
+    """校验后的派发输入。保留显式参数名，区分默认行数和主动指定的行数。"""
+
+    spec: ToolSpec
+    ctx: ToolContext
+    args: dict[str, object]
+    explicit_fields: frozenset[str]
+
+
+def prepare_tool(
     name: str,
-    java: JavaClient,
     ctx: ToolContext,
     raw_args: dict[str, object] | None = None,
-) -> ToolEnvelope:
-    """执行一次工具调用。参数在这里校验，锚点在这里检查。"""
+) -> PreparedTool:
+    """只准备，不外发。查缓存前也必须通过当前锚点校验。"""
     spec = TOOLS.get(name)
     if spec is None:
         raise ToolError.unknown_tool(name, sorted(TOOLS))
 
     normalized = normalize_args(name, raw_args)
     _check_anchor(spec, ctx, normalized.args)
+    return PreparedTool(spec, ctx, normalized.args, frozenset(raw_args or ()))
 
-    return await spec.execute(java, ctx, normalized.args)
+
+async def execute_prepared(prepared: PreparedTool, java: JavaClient) -> ToolEnvelope:
+    """只发一次，重试与预算归上层执行策略管理。"""
+    return await prepared.spec.execute(java, prepared.ctx, prepared.args)
+
+
+async def execute_tool(
+    name: str,
+    java: JavaClient,
+    ctx: ToolContext,
+    raw_args: dict[str, object] | None = None,
+) -> ToolEnvelope:
+    """保留无需轮内策略的调用入口，例如源码引用的花名册校验。"""
+    return await execute_prepared(prepare_tool(name, ctx, raw_args), java)
 
 
 def _check_anchor(spec: ToolSpec, ctx: ToolContext, args: dict[str, object]) -> None:

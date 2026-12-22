@@ -1,7 +1,6 @@
 """工具执行入口（R6 第一阶段）—— 参数校验、起点检查、执行体调用。
 
-六选一删除后，`execute_tool` 是唯一的调用协议；这些用例钉住
-「错在打 Java 之前被拦住」和「归一化后的参数真的传下去了」。
+覆盖直接调用和策略使用的准备、派发两步。两条路径应当执行同一套参数契约。
 """
 
 import pytest
@@ -9,7 +8,7 @@ import pytest
 from app.models.tool import ChainDirection
 from app.tools import registry
 from app.tools.errors import ErrorReason, ToolError
-from app.tools.executor import execute_tool
+from app.tools.executor import execute_prepared, execute_tool, prepare_tool
 from app.tools.java_client import ToolTransportError
 from fakes import (
     ORDER_CONTROLLER,
@@ -77,6 +76,33 @@ async def test_executes_with_enum_conversion():
     assert java.kwargs[0]["max_depth"] == 2
 
 
+async def test_prepare_captures_effective_arguments_without_request():
+    java = FakeJava(ok_chain())
+    raw = {"uid": OWNER, "direction": "up", "maxDepth": "2"}
+    prepared = prepare_tool("call-chain", ctx(OWNER), raw)
+    assert prepared.explicit_fields == frozenset(raw)
+    assert prepared.args["maxNodes"] == 40
+    assert prepared.args["direction"] == "UP"
+    assert prepared.args["maxDepth"] == 2
+    raw["maxDepth"] = 5
+    await execute_prepared(prepared, java)
+    assert java.call_count == 1
+    assert java.kwargs[0]["max_depth"] == 2
+
+
+async def test_method_body_checks_actual_target_even_when_uid_is_known():
+    java = FakeJava()
+    with pytest.raises(ToolError):
+        await execute_tool("method-body", java, ctx(OWNER), {
+            "uid": OWNER, "methodUid": "another.Class#foo()",
+        })
+    assert java.call_count == 0
+    prepared = prepare_tool("method-body", ctx(OWNER), {
+        "uid": OWNER, "methodUid": OWNER + "#foo()",
+    })
+    assert "uid" not in prepared.args
+
+
 async def test_transport_error_propagates():
     """传输错误交给循环变成 tool 消息 —— 执行入口不吞。"""
     java = FakeJava(ok_chain(), raises=ToolTransportError("down"))
@@ -103,7 +129,7 @@ async def test_get_domain_passes_area_uid():
 
 async def test_get_capability_passes_capability_uid_untouched():
     """能力 uid 是不透明的：空格和 # 必须原样到达 Java，不能收敛/切分。"""
-    capability_uid = "SCHEDULED a.Job#run()"
+    capability_uid = " SCHEDULED a.Job#run() "
     java = FakeJava(capability_detail_envelope=ok_capability_detail())
     await execute_tool(
         "get-capability", java, ctx(), {"capabilityUid": capability_uid}

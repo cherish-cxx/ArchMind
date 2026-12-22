@@ -3,11 +3,7 @@
 和 `models/context.py` 的分工：那边是**会话状态**，这边是**跨会话的派生事实**。
 共同点是一律不持有图对象，只存 uid 字符串。
 
-## v1 只写两类
-
-`FACT` / `OPEN_QUESTION`。`PREFERENCE` / `CORRECTION` 留在枚举里是因为它们是
-schema 的一部分，但写入路径不使用 —— 见方案 §1.1 D9。**不在仓库层拦截**：
-拦截属于写入方，仓库保持通用，否则以后恢复这两类还要改数据层。
+4B 后台仅提取 FACT 和 PREFERENCE。保留 OPEN_QUESTION 的历史行及其显示标签。
 
 ## 为什么哈希不折叠大小写
 
@@ -26,7 +22,6 @@ MAX_TEXT_CHARS = 120
 class MemoryType(StrEnum):
     FACT = "FACT"
     OPEN_QUESTION = "OPEN_QUESTION"
-    #: v1 不写，恢复时需要先定作用域（方案 §1.3 P2）
     PREFERENCE = "PREFERENCE"
     CORRECTION = "CORRECTION"
 
@@ -112,4 +107,9 @@ class MemoryHit:
 
     @property
     def label(self) -> str:
-        return "事实" if self.type is MemoryType.FACT else "未决"
+        return {
+            MemoryType.FACT: "事实",
+            MemoryType.PREFERENCE: "偏好",
+            MemoryType.OPEN_QUESTION: "未决",
+            MemoryType.CORRECTION: "纠正",
+        }[self.type]

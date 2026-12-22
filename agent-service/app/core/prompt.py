@@ -13,6 +13,12 @@ R6 第三步之后只剩两条 prompt：
 import json
 
 from app.core.memory import render_memories
+from app.core.tool_render import (
+    RenderedTool,
+    bound_tool_content,
+    public_tool_note,
+    render_method_body,
+)
 from app.models.context import AgentContext
 from app.models.domain import (
     CapabilityDetail,
@@ -190,23 +196,6 @@ def _render_relations(data: ClassRelations) -> str:
     return "\n".join(lines)
 
 
-def _render_method_body(data: MethodBody) -> str:
-    if not data.methods:
-        return "（没有取到方法源码）" + (f"：{data.note}" if data.note else "")
-    lines: list[str] = []
-    for m in data.methods:
-        if m.error:
-            lines.append(f"--- {m.uid}  读取失败：{m.error}")
-            continue
-        lines.append(f"--- {m.uid}  (第 {m.start_line}-{m.end_line} 行)")
-        if m.resolved_from:
-            # 请求的是接口方法、实际切了实现类 —— 这层跳转必须让 LLM 知道，
-            # 否则它会把实现类的代码当成接口的代码讲
-            lines.append(f"    （接口 {m.resolved_from} 自动跳到了实现类）")
-        lines.append(m.code or "")
-    return "\n".join(lines)
-
-
 def _render_domains(domains: list[DomainSummary]) -> str:
     """领域列表：一行一个领域，便于模型按名字/能力数挑目标。"""
     lines = [
@@ -338,7 +327,7 @@ def _render_envelope(env: ToolEnvelope) -> str:
     if isinstance(data, ClassRelations):
         return _render_relations(data)
     if isinstance(data, MethodBody):
-        return _render_method_body(data)
+        return render_method_body(data).content
     # 兜底：list[ClassNode] 等
     return json_dumps(data)
 
@@ -346,7 +335,7 @@ def _render_envelope(env: ToolEnvelope) -> str:
 def render_tool_result(env: ToolEnvelope) -> str:
     """把工具结果渲染成一段文本 —— 供循环写进 `tool` 消息。
 
-    ⚠️ `ok:false` 必须**原样讲清原因**：Java 的业务失败是「200 + ok:false」，
+    ⚠️ `ok:false` 必须**讲清可公开的原因**：Java 的业务失败是「200 + ok:false」，
     这时 `data` 是 None —— 只渲染 data 的话模型收到的是字面量 `null`，
     既不知道失败了、也不知道为什么，于是会拿同样的调用再试一遍。
     2026-11 的 A/B 实测就撞上了：`method-body` 连续三次读不到文件，
@@ -354,10 +343,17 @@ def render_tool_result(env: ToolEnvelope) -> str:
     """
     if not env.ok:
         return json.dumps(
-            {"ok": False, "note": env.note or "工具没有给出原因"},
+            {"ok": False, "note": public_tool_note(env.note)},
             ensure_ascii=False,
         )
     return _render_envelope(env)
+
+
+def render_bounded_tool_result(env: ToolEnvelope, max_chars: int) -> RenderedTool:
+    """循环统一使用此入口，确保补充引用只来自实际交给模型的源码。"""
+    if env.ok and isinstance(env.data, MethodBody):
+        return render_method_body(env.data, max_chars)
+    return RenderedTool(bound_tool_content(render_tool_result(env), max_chars))
 
 
 def json_dumps(obj) -> str:

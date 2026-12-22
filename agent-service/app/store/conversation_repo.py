@@ -16,10 +16,11 @@
 import dataclasses
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, delete, func, select, text, update
+from sqlalchemy import and_, delete, func, select, tuple_, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.context import AgentContext, ChatMessage, MessageRole, TurnArtifacts
@@ -27,6 +28,46 @@ from app.store.db import Database
 from app.store.orm import ContextSnapshot, Conversation, Turn
 
 logger = logging.getLogger(__name__)
+
+
+_SCAN_PAGE_SIZE = 50
+_PENDING = (
+    Turn.memory_distilled_at.is_(None),
+    Turn.status == "ACTIVE",
+    Turn.outcome != "NAVIGATE",
+)
+
+
+def _lineage(parent: dict[int, int | None], head: int, cid: str) -> set[int] | None:
+    """None 仅代表无快照的旧会话。坏链用空集拒绝读取，禁止退回全量流水。"""
+    if not parent:
+        return None
+    active: set[int] = set()
+    cur: int | None = head
+    while cur is not None:
+        if cur in active or cur not in parent:
+            logger.warning("invalid_snapshot_chain cid=%s head=%s turn=%s", cid, head, cur)
+            return set()
+        active.add(cur)
+        cur = parent[cur]
+    return active
+
+
+async def _snapshot_parents(
+    s: AsyncSession, owners: list[tuple[str, int, int]]
+) -> dict[str, dict[int, int | None]]:
+    """一次读取整页的父指针，避免扫描时逐个拉取完整快照。"""
+    parent: dict[str, dict[int, int | None]] = {cid: {} for cid, _, _ in owners}
+    rows = await s.execute(
+        select(ContextSnapshot.conversation_id, ContextSnapshot.turn_no,
+               ContextSnapshot.parent_turn_no).where(
+            tuple_(ContextSnapshot.conversation_id, ContextSnapshot.user_id,
+                   ContextSnapshot.project_id).in_(owners)
+        )
+    )
+    for cid, no, prev in rows:
+        parent[cid][no] = prev
+    return parent
 
 
 class ConversationForbidden(Exception):
@@ -47,6 +88,10 @@ class ConversationRepo:
         self.window_max_messages = settings.message_window_max_messages
         self.window_max_chars = settings.message_window_max_chars
         self.max_payload_bytes = settings.agent_turn_max_payload_bytes
+
+    @property
+    def database(self) -> Database:
+        return self._db
 
     async def aclose(self) -> None:
         await self._db.aclose()
@@ -109,22 +154,40 @@ class ConversationRepo:
             )).scalar_one_or_none()
         return int(n or 0)
 
-    async def load_recent_messages(        self, user_id: int, project_id: int, conversation_id: str, limit_turns: int = 8
+    async def _active_turn_nos(
+        self, s: AsyncSession, user_id: int, project_id: int, conversation_id: str
+    ) -> set[int] | None:
+        head = (await s.execute(
+            select(Conversation.turn_count).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.project_id == project_id,
+            )
+        )).scalar_one_or_none()
+        if head is None:
+            return set()
+        parents = await _snapshot_parents(s, [(conversation_id, user_id, project_id)])
+        return _lineage(parents[conversation_id], head, conversation_id)
+
+    async def _branch_filter(
+        self, s: AsyncSession, user_id: int, project_id: int, conversation_id: str
+    ):
+        active = await self._active_turn_nos(s, user_id, project_id, conversation_id)
+        where = and_(Turn.conversation_id == conversation_id, Turn.user_id == user_id,
+                     Turn.project_id == project_id)
+        return where if active is None else and_(where, Turn.turn_no.in_(active))
+
+    async def load_recent_messages(
+        self, user_id: int, project_id: int, conversation_id: str, limit_turns: int = 8
     ) -> list[dict[str, Any]]:
-        """冷加载时重建窗口用：按 turn_no 正序取最近 N 轮，拼接 transcript。"""
+        """冷加载重建窗口也先限定分支，防止损坏快照让旧路径进入下一轮。"""
         async with self._db.session() as s:
+            branch = await self._branch_filter(s, user_id, project_id, conversation_id)
             rows = (await s.execute(
-                select(Turn.transcript_json).where(
-                    Turn.conversation_id == conversation_id,
-                    Turn.user_id == user_id,
-                    Turn.project_id == project_id,
-                    Turn.status == "ACTIVE",
-                ).order_by(Turn.turn_no.desc()).limit(limit_turns)
+                select(Turn.transcript_json).where(branch, Turn.status == "ACTIVE")
+                .order_by(Turn.turn_no.desc()).limit(limit_turns)
             )).scalars().all()
-        messages: list[dict[str, Any]] = []
-        for chunk in reversed(rows):
-            messages.extend(chunk or [])
-        return messages
+        return [m for chunk in reversed(rows) for m in (chunk or [])]
 
     async def list_conversations(
         self, user_id: int, project_id: int | None = None, limit: int = 50
@@ -144,92 +207,94 @@ class ConversationRepo:
             rows = (await s.execute(stmt)).scalars().all()
         return list(rows)
 
-    async def _active_turn_nos(self, conversation_id: str) -> set[int]:
-        """当前活跃线 = 最新快照沿 parent_turn_no 回溯到根收集的 turn_no 集合。"""
-        async with self._db.session() as s:
-            rows = (await s.execute(
-                select(ContextSnapshot.turn_no, ContextSnapshot.parent_turn_no)
-                .where(ContextSnapshot.conversation_id == conversation_id)
-            )).all()
-        parent = {int(r[0]): (int(r[1]) if r[1] is not None else None) for r in rows}
-        cur = max(parent) if parent else None
-        active: set[int] = set()
-        while cur is not None and cur not in active and cur in parent:
-            active.add(cur)
-            cur = parent[cur]
-        return active
-
     async def load_turns(
         self, user_id: int, project_id: int, conversation_id: str
     ) -> list[Turn]:
-        """会话历史页用：只返回当前 head 沿 parent_turn_no 回溯的祖先链上的轮次。
-
-        无快照时退化为原全量查询（旧会话迁移后还没新快照的极端情况）。
-        不按 status 过滤 —— 本方案不改 status。
-        """
-        active = await self._active_turn_nos(conversation_id)
-        stmt = select(Turn).where(
-            Turn.conversation_id == conversation_id,
-            Turn.user_id == user_id,
-            Turn.project_id == project_id,
-        )
-        if active:
-            stmt = stmt.where(Turn.turn_no.in_(active))
-        stmt = stmt.order_by(Turn.turn_no.asc())
+        """历史页按祖先链展示，消费状态不影响可见性。"""
         async with self._db.session() as s:
-            rows = (await s.execute(stmt)).scalars().all()
-        return list(rows)
+            branch = await self._branch_filter(s, user_id, project_id, conversation_id)
+            return list((await s.execute(
+                select(Turn).where(branch).order_by(Turn.turn_no)
+            )).scalars())
 
-    # ==================== 记忆蒸馏（R5 阶段 3）====================
+    # ==================== 记忆蒸馏 ====================
 
     async def idle_conversations_for_distill(
         self, idle_minutes: int, limit: int = 10, max_age_days: int = 7
     ) -> list[tuple[str, int, int]]:
-        """找"已经空闲、且还有未蒸馏回合"的会话。
-
-        空闲判定在 **SQL 里**用 `NOW()` 做：`created_at` 由 MySQL 服务器时钟写入，
-        在 Python 里算截止时间会遇到时区差（本机 UTC vs 服务器本地时间）。
-
-        `max_age_days` 是**下限**：首次打开开关时，不该把几个月前的历史全部蒸一遍，
-        那会在一夜之间烧掉大量 LLM 调用。
-        """
-        cutoff = func.date_sub(
-            func.now(3), text(f"INTERVAL {int(idle_minutes)} MINUTE")
-        )
-        floor = func.date_sub(
-            func.now(3), text(f"INTERVAL {int(max_age_days)} DAY")
-        )
+        """候选按时间和 ID 翻页。仅当前链有近期待处理问答时才占蒸馏名额。"""
+        if limit <= 0:
+            return []
+        found: list[tuple[str, int, int]] = []
+        invalid = 0
         async with self._db.session() as s:
-            rows = (await s.execute(
-                select(Turn.conversation_id, Turn.user_id, Turn.project_id)
-                .where(Turn.memory_distilled_at.is_(None), Turn.status == "ACTIVE")
-                .group_by(Turn.conversation_id, Turn.user_id, Turn.project_id)
-                .having(and_(
-                    func.max(Turn.created_at) < cutoff,
-                    func.max(Turn.created_at) > floor,
-                ))
-                .order_by(func.max(Turn.created_at))
-                .limit(limit)
-            )).all()
-        return [(r[0], int(r[1]), int(r[2])) for r in rows]
+            # 用数据库时钟统一两条时间边界。fork 没有流水，空闲计时必须看会话。
+            now = (await s.execute(select(func.now()))).scalar_one()
+            cutoff = now - timedelta(minutes=idle_minutes)
+            floor = now - timedelta(days=max_age_days)
+            recent = select(Turn.id).where(
+                Turn.conversation_id == Conversation.id, Turn.user_id == Conversation.user_id,
+                Turn.project_id == Conversation.project_id, *_PENDING, Turn.created_at > floor,
+            ).exists()
+            candidates = (
+                select(Conversation.id, Conversation.user_id, Conversation.project_id,
+                       Conversation.turn_count, Conversation.updated_at)
+                .where(Conversation.updated_at < cutoff, recent)
+                .order_by(Conversation.updated_at, Conversation.id)
+                .limit(_SCAN_PAGE_SIZE)
+            )
+            page = candidates
+            while len(found) < limit:
+                rows = (await s.execute(page)).all()
+                if not rows:
+                    break
+                owners = [(row.id, row.user_id, row.project_id) for row in rows]
+                parents = await _snapshot_parents(s, owners)
+                pending = {row.id: set() for row in rows}
+                for cid, no in await s.execute(
+                    select(Turn.conversation_id, Turn.turn_no).where(
+                        tuple_(Turn.conversation_id, Turn.user_id, Turn.project_id).in_(owners),
+                        *_PENDING, Turn.created_at > floor,
+                    )
+                ):
+                    pending[cid].add(no)
+
+                for row, owner in zip(rows, owners):
+                    active = _lineage(parents[row.id], row.turn_count, row.id)
+                    if active is not None and not active:
+                        invalid += 1
+                        continue
+                    if pending[row.id] and (
+                        active is None or not active.isdisjoint(pending[row.id])
+                    ):
+                        found.append(owner)
+                        if len(found) == limit:
+                            break
+                if len(rows) < _SCAN_PAGE_SIZE:
+                    break
+                last = rows[-1]
+                page = candidates.where(
+                    tuple_(Conversation.updated_at, Conversation.id) > (last.updated_at, last.id)
+                )
+        if invalid:
+            logger.warning("distill_scan invalid_chains=%d", invalid)
+        return found
+
+    async def undistilled_in_session(
+        self, s: AsyncSession, user_id: int, project_id: int, conversation_id: str,
+        limit: int = 30,
+    ) -> list[Turn]:
+        """读取与事务内复核共用此查询，先过滤当前分支再取上限。"""
+        branch = await self._branch_filter(s, user_id, project_id, conversation_id)
+        return list((await s.execute(
+            select(Turn).where(branch, *_PENDING).order_by(Turn.turn_no).limit(limit)
+        )).scalars())
 
     async def load_undistilled_turns(
         self, user_id: int, project_id: int, conversation_id: str, limit: int = 30
     ) -> list[Turn]:
         async with self._db.session() as s:
-            rows = (await s.execute(
-                select(Turn)
-                .where(
-                    Turn.conversation_id == conversation_id,
-                    Turn.user_id == user_id,
-                    Turn.project_id == project_id,
-                    Turn.memory_distilled_at.is_(None),
-                    Turn.status == "ACTIVE",
-                )
-                .order_by(Turn.turn_no)
-                .limit(limit)
-            )).scalars().all()
-        return list(rows)
+            return await self.undistilled_in_session(s, user_id, project_id, conversation_id, limit)
 
     async def mark_turns_distilled(self, ids: list[int]) -> int:
         """标记已蒸过。**只在这一轮处理完之后调用** —— 失败不标，下次重试。"""

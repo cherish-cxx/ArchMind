@@ -54,8 +54,9 @@ def test_ghost_uid_dropped_only_from_its_section(caplog):
 
     assert r.sections[0].cited_uids == [A]
     assert r.sections[1].cited_uids == [B], "别的段不该被牵连"
-    assert any("有脏引用" in rec.getMessage() for rec in caplog.records), \
-        "日志必须能定位到是哪一段编的"
+    assert "第 1 段" in caplog.text and "第 2 段" not in caplog.text
+    assert "有脏引用" not in caplog.text and GHOST not in caplog.text, \
+        "按段落序号定位，日志不泄漏模型原文或 uid"
 
 
 def test_empty_section_dropped_but_others_survive():

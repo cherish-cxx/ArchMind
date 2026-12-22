@@ -49,6 +49,9 @@ services:
       - QDRANT_CAPABILITY_COLLECTION=${QDRANT_CAPABILITY_COLLECTION:-archmind_capabilities}
       # R5 记忆。compose 只注入这里显式列出的变量 —— 只在 deploy/.env 里写不起作用。
       - MEMORY_ENABLED=${MEMORY_ENABLED:-false}
+      # 只影响问答 Agent，按四组对照结果分别开启。
+      - TOOL_RETRY_ENABLED=${TOOL_RETRY_ENABLED:-false}
+      - TOOL_STALL_GUARD_ENABLED=${TOOL_STALL_GUARD_ENABLED:-false}
       # 只结算最近 N 天结束的会话；首次上线设 0，避免把历史会话一次蒸完
       - MEMORY_DISTILL_MAX_AGE_DAYS=${MEMORY_DISTILL_MAX_AGE_DAYS:-7}
     depends_on:

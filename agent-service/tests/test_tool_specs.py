@@ -86,3 +86,11 @@ def test_domain_tool_parameter_names_are_camel_case_and_defaults():
 
     assert set(TOOLS["get-capability"].input_schema["properties"]) == {"capabilityUid"}
     assert TOOLS["list-domains"].input_schema["properties"] == {}
+
+
+def test_existing_queries_opt_in_and_new_tools_default_to_no_reuse_or_retry():
+    from app.tools.registry import ToolSpec
+
+    assert all(spec.cacheable and spec.retry_safe for spec in TOOLS.values())
+    new = ToolSpec("new", TOOLS["overview"].execute, False, "new", {})
+    assert not new.cacheable and not new.retry_safe

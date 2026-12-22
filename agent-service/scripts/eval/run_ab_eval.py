@@ -1,14 +1,8 @@
-"""R6 多步循环评测：同一批问题跑 `/ask` 现在唯一的链路（tools）。
+"""R6 多步循环评测。默认评测当前服务设置，--policy-matrix 对比四组工具策略。
 
-R6 第二步的 A/B 已经在 2026-11-04 跑完（结论见 `tests/` 与记忆）：
-legacy 腿随六选一删除，这里只保留 tools 的度量。
-保留这个脚本是因为**20 题 golden question 的验收口径**还要继续用。
-
-比四个数（路线图 §R6 的验收口径）：
-  - **工具调用次数**：多步到底多查了几次
-  - **token**：变好是不是靠变贵换来的
-  - **citation 越界数**：从**原始模型输出**里数，落库的 citations 已经过滤过了
-  - **端到端延迟**
+沿用 R6 的工具、Token、原始引用和延迟指标，分开汇总逻辑查询与实际 HTTP 派发。
+重发恢复率按取得合法信封的重发数计算，最终失败率按逻辑查询数计算。
+降级率与 P95 只统计返回答复的轮次，未返回答复的异常另计。分母为零时比率为 null。
 
 用法（在 agent-service 目录下）：
 
@@ -19,6 +13,10 @@ legacy 腿随六选一删除，这里只保留 tools 的度量。
     # 换一套自己的问题（`{"questions": [{"id","question"}]}` 或裸数组都行）
     python scripts/eval/run_ab_eval.py --project-id 1 --dataset my-questions.json --out out.json
 
+    # 每题按关闭两项、仅重试、仅提前收尾、两项都开运行，互不共享轮内状态
+    python scripts/eval/run_ab_eval.py --project-id 2115334472151040002 \
+        --policy-matrix --dataset scripts/eval/r6_golden.json --out scripts/eval/out/policy.json
+
 需要 Java + DeepSeek + embed + Qdrant + Redis。
 **记忆默认不参与** —— 那是另一条变量，先把链路本身比清楚。
 要连记忆一起比就加 `--with-memory`（此时还需要 MySQL 与 `MEMORY_ENABLED=true`）。
@@ -27,6 +25,8 @@ legacy 腿随六选一删除，这里只保留 tools 的度量。
 import argparse
 import asyncio
 import json
+import logging
+import math
 import statistics
 import sys
 from datetime import datetime, timezone
@@ -51,6 +51,22 @@ from app.tools.memory_store import MemoryStore  # noqa: E402
 from app.tools.qdrant_store import QdrantStore  # noqa: E402
 
 MODES = ("tools",)
+POLICY_MATRIX = {
+    "baseline": {"retry_enabled": False, "stall_guard_enabled": False},
+    "retry_only": {"retry_enabled": True, "stall_guard_enabled": False},
+    "stall_guard_only": {"retry_enabled": False, "stall_guard_enabled": True},
+    "retry_and_stall_guard": {"retry_enabled": True, "stall_guard_enabled": True},
+}
+
+# 只选取本轮计数。缓存键、参数与源码不随诊断信息写入评测报告。
+TOOL_COUNTERS = {
+    "managedHttpAttempts": "http_attempts", "rosterAttempts": "roster_attempts",
+    "retries": "retry_count", "recovered": "recovered_count", "failed": "failed_count",
+    "cacheHits": "cache_hits", "suppressed": "suppressed_count",
+    "stalledBatches": "stalled_batches", "stallPrompts": "stall_prompts",
+    "stopCandidates": "stop_candidates", "resumedAfterCandidate": "resumed_after_candidate",
+    "stallStops": "stall_stops",
+}
 
 #: 断点披露的判据。和 prompt 里要求模型用的措辞对齐 —— 它在讲边界时
 #: 必须说「没解析到 / 跨服务」，而不是讲成「到此结束」。
@@ -60,8 +76,9 @@ GAP_WORDS = ("断点", "没解析", "没有解析", "未解析", "跨服务", "�
 def parse_args():
     p = argparse.ArgumentParser(description="R6 多步循环评测")
     p.add_argument("--project-id", type=int, required=True)
-    p.add_argument("--dataset", type=Path,
-                   default=Path("tests/golden_questions.json"))
+    p.add_argument("--dataset", type=Path)
+    p.add_argument("--policy-matrix", action="store_true",
+                   help="逐题比较四组工具策略，默认使用 scripts/eval/r6_golden.json")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--user-id", type=int, default=0)
     p.add_argument("--limit", type=int, default=0, help="只跑前 N 题，0 = 全部")
@@ -74,7 +91,11 @@ def parse_args():
     p.add_argument("--collection", default=settings.qdrant_collection)
     p.add_argument("--redis-url", default=settings.redis_url)
     p.add_argument("--redis-db", type=int, default=settings.redis_db)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.dataset is None:
+        args.dataset = (Path(__file__).with_name("r6_golden.json") if args.policy_matrix
+                        else Path("tests/golden_questions.json"))
+    return args
 
 
 def load_questions(path: Path) -> list[dict]:
@@ -90,20 +111,23 @@ def _cited_uids(text: str) -> list[str]:
     """从一段模型输出里取 citedUids。兼容 `{sections[]}` 与旧的 `{citedUids}`。"""
     try:
         obj = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return []
     if not isinstance(obj, dict):
         return []
 
-    if isinstance(obj.get("sections"), list):
-        return [
-            uid
-            for section in obj["sections"]
-            if isinstance(section, dict)
-            for uid in (section.get("citedUids") or [])
-            if isinstance(uid, str)
-        ]
-    return [uid for uid in (obj.get("citedUids") or []) if isinstance(uid, str)]
+    sections = obj.get("sections")
+    if sections is None:
+        sections = [obj]
+    if not isinstance(sections, list):
+        return []
+    return [
+        uid
+        for section in sections
+        if isinstance(section, dict) and isinstance(section.get("citedUids"), list)
+        for uid in section["citedUids"]
+        if isinstance(uid, str)
+    ]
 
 
 def _offered_citations(turn) -> list[str]:
@@ -117,6 +141,13 @@ def _offered_citations(turn) -> list[str]:
             if tool_call.get("name") == "answer":
                 return _cited_uids(tool_call.get("arguments") or "")
     return []
+
+
+def _tool_counts(ctx: AgentContext) -> dict[str, int]:
+    counts = {name: ctx.turn.tool_metrics.get(key, 0) for name, key in TOOL_COUNTERS.items()}
+    counts["toolCalls"] = ctx.budget.tool_calls_this_turn
+    counts["httpAttempts"] = counts["managedHttpAttempts"] + counts["rosterAttempts"]
+    return counts
 
 
 def _metrics(question: dict, ctx: AgentContext, resp) -> dict:
@@ -139,7 +170,7 @@ def _metrics(question: dict, ctx: AgentContext, resp) -> dict:
         "llmCalls": len(llm_calls),
         "tokensIn": sum(int(c.get("tokensIn") or 0) for c in llm_calls),
         "tokensOut": sum(int(c.get("tokensOut") or 0) for c in llm_calls),
-        "toolCalls": ctx.budget.tool_calls_this_turn,
+        **_tool_counts(ctx),
         "toolNames": [r.name for r in ctx.turn.tool_results],
         "evidenceUids": len(ctx.turn.evidence),
         "sections": len(resp.sections),
@@ -175,16 +206,18 @@ async def run_mode(
         )
         try:
             resp = await run_agent_turn(
-                ctx, question["question"], java, llm, retriever, memory
+                ctx, question["question"], java, llm, retriever, memory,
+                **POLICY_MATRIX.get(mode, {}),
             )
         except Exception as e:  # noqa: BLE001 —— 一题失败不该终止整轮评测
-            runs.append({"error": f"{type(e).__name__}: {e}"})
+            # 原始异常可能含上游正文。保留已产生的流量和类别即可。
+            runs.append({"error": type(e).__name__, **_tool_counts(ctx)})
             continue
         runs.append(_metrics(question, ctx, resp))
 
     good = [r for r in runs if "error" not in r]
     if not good:
-        return {"error": runs[0]["error"] if runs else "no runs"}
+        return {"error": runs[0]["error"], "runs": runs}
     return {**good[0], "runs": runs}
 
 
@@ -193,6 +226,10 @@ async def run_mode(
 
 def _mean(values: list[float]) -> float | None:
     return round(statistics.fmean(values), 1) if values else None
+
+
+def _rate(numerator: int, denominator: int) -> float | None:
+    return round(numerator / denominator, 4) if denominator else None
 
 
 def _runs_of(metrics: dict) -> list[dict]:
@@ -236,29 +273,41 @@ def _drift(per_question: list[dict]) -> dict:
 
 def summarize(rows: list[dict], mode: str) -> dict:
     per_question = [r[mode] for r in rows if "error" not in r[mode]]
-    ok = [
-        run
-        for metrics in per_question
-        for run in _runs_of(metrics)
-        if "error" not in run
-    ]
+    runs = [run for r in rows for run in _runs_of(r[mode])]
+    ok = [run for run in runs if "error" not in run]
+    # 失败的轮次也可能已经派发请求，已有的工具流量不能漏计。
+    totals = {
+        key: sum(run.get(key, 0) for run in runs)
+        for key in ("toolCalls", "httpAttempts", *TOOL_COUNTERS)
+    }
+    latencies = sorted(r["latencyMs"] for r in ok)
+    degrades = sum(r["outcome"] in ("DEGRADED", "TOOL_DOWN", "TOOL_NO") for r in ok)
     offered = sum(r["citationsOffered"] for r in ok)
     ungrounded = sum(r["citationsUngrounded"] for r in ok)
     return {
         "questions": len(per_question),
         "runs": len(ok),
-        "errors": sum(1 for r in rows if "error" in r[mode])
-                  + sum(1 for metrics in per_question
-                        for run in _runs_of(metrics) if "error" in run),
+        "errors": len(runs) - len(ok),
         "answers": sum(1 for r in ok if r["outcome"] == "OK"),
-        "degrades": sum(1 for r in ok if r["outcome"] in ("DEGRADED", "TOOL_DOWN", "TOOL_NO")),
+        "degrades": degrades,
+        "degradeRate": _rate(degrades, len(ok)),
         "clarifies": sum(
             1 for r in ok if r["outcome"] in ("CLARIFY", "NEED_ANCHOR", "REFUSE")
         ),
-        "meanLatencyMs": _mean([r["latencyMs"] for r in ok]),
+        "meanLatencyMs": _mean(latencies),
+        "p95LatencyMs": latencies[math.ceil(len(latencies) * 0.95) - 1] if latencies else None,
         "meanLlmCalls": _mean([r["llmCalls"] for r in ok]),
         "meanToolCalls": _mean([r["toolCalls"] for r in ok]),
         "maxToolCalls": max((r["toolCalls"] for r in ok), default=0),
+        **{f"total{key[0].upper()}{key[1:]}": value for key, value in totals.items()},
+        # 重发拿到合法信封就算传输恢复，含 ok=false。最终失败只统计传输或契约失败。
+        "retryRecoveryRate": _rate(totals["recovered"], totals["retries"]),
+        "finalFailureRate": _rate(totals["failed"], totals["toolCalls"]),
+        # 仅在继续调查后观察到新进展，才列入提前收尾可能误判的人工复查清单。
+        "reviewStopCandidateIds": [
+            row["id"] for row in rows
+            if any(run.get("resumedAfterCandidate") for run in _runs_of(row[mode]))
+        ],
         "totalTokensIn": sum(r["tokensIn"] for r in ok),
         "totalTokensOut": sum(r["tokensOut"] for r in ok),
         "citationsOffered": offered,
@@ -270,16 +319,17 @@ def summarize(rows: list[dict], mode: str) -> dict:
     }
 
 
-def _line(row: dict) -> str:
+def _line(row: dict, modes: tuple[str, ...] = MODES) -> str:
     parts = [f"{row['id']:<8}"]
-    for mode in MODES:
+    for mode in modes:
         m = row[mode]
         if "error" in m:
             parts.append(f"{mode}: ERROR")
             continue
+        http = f"http={m['httpAttempts']} " if mode in POLICY_MATRIX else ""
         parts.append(
             f"{mode}: {m['latencyMs']}ms "
-            f"llm={m['llmCalls']} tool={m['toolCalls']} "
+            f"llm={m['llmCalls']} tool={m['toolCalls']} {http}"
             f"tok={m['tokensIn']}+{m['tokensOut']} "
             f"cite={m['citations']}(越界{m['citationsUngrounded']}) "
             f"{m['outcome']}"
@@ -291,7 +341,11 @@ def _line(row: dict) -> str:
 
 
 async def main() -> int:
+    for name in ("httpx", "httpcore"):
+        if logging.getLogger(name).getEffectiveLevel() < logging.WARNING:
+            logging.getLogger(name).setLevel(logging.WARNING)
     args = parse_args()
+    modes = tuple(POLICY_MATRIX) if args.policy_matrix else MODES
     questions = load_questions(args.dataset)
     if args.ids:
         wanted = {x.strip() for x in args.ids.split(",") if x.strip()}
@@ -314,13 +368,13 @@ async def main() -> int:
     try:
         for question in questions:
             row = {"id": question["id"], "question": question["question"]}
-            for mode in MODES:
+            for mode in modes:
                 row[mode] = await run_mode(
                     mode, question, args=args, java=java, llm=llm,
                     retriever=retriever, memory=memory,
                 )
             rows.append(row)
-            print(_line(row))
+            print(_line(row, modes))
     finally:
         await java.aclose()
         await llm.aclose()
@@ -328,13 +382,13 @@ async def main() -> int:
         await qdrant.aclose()
         await rds.aclose()
 
-    tools = summarize(rows, "tools")
+    summaries = {mode: summarize(rows, mode) for mode in modes}
     report = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "projectId": args.project_id,
         "dataset": str(args.dataset),
         "memoryEnabled": bool(args.with_memory),
-        "summary": {"tools": tools},
+        "summary": summaries,
         "perQuestion": rows,
     }
 
@@ -342,8 +396,10 @@ async def main() -> int:
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print()
-    print(f"tools: {tools}")
-    print(f"drift: {tools['drift']}")
+    for mode, summary in summaries.items():
+        print(f"{mode}: {summary}")
+    if not args.policy_matrix:
+        print(f"drift: {summaries['tools']['drift']}")
     print(f"[OK] 结果已写入 {args.out}")
     return 0
 

@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # 预算见 `Budget`，这里只是防止单次挂死。完整证据（R6 第二步）见路线图。
     llm_timeout: float = 25.0
 
+    # 先记录基线。重发和提前收尾分别做对照，独立启用。
+    tool_retry_enabled: bool = False
+    tool_stall_guard_enabled: bool = False
+
     #     ——————————Redis db1：context——————————————
     redis_url:str = "redis://localhost:6379"
     redis_db:int = 1

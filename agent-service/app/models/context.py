@@ -41,13 +41,13 @@ CURRENT_CONTEXT_VERSION = 2
 class Budget(CamelModel):
     """本轮的预算。循环靠它刹车（设计 §8-C3）。
 
-    `steps` 与 `toolCalls` 是**两层**刹车，不是重复：一次工具调用算一个 step，
-    但 LLM 可能在两次调用之间插一步「我信息够了」的判断。
+    规划步数和模型调用由 _ask 计数。逻辑工具预算只在首次外发前扣减，
+    HTTP 重发和界面可见的工具步骤单独统计。
     """
 
     turns: int = 0                    # 这个会话总共聊了几轮（由落库后的 turn_no 回填）
     steps_used: int = 0               # **本轮**已用步数 —— 每轮开头清零
-    tool_calls_this_turn: int = 0     # **本轮**已打 Java 次数 —— 每轮开头清零
+    tool_calls_this_turn: int = 0     # 本轮已启动的查询，含预取和失败
     llm_calls_this_turn: int = 0      # **本轮**已调模型次数 —— 每轮开头清零
     tool_calls_limit: int = 8
     llm_calls_limit: int = 6
@@ -134,6 +134,8 @@ class TurnArtifacts:
     #: 下轮要用记忆会重新召回，存下来只会让快照随会话膨胀。
     memory_hits: list[MemoryHit] = dc_field(default_factory=list)
     tool_results: list[ToolResult] = dc_field(default_factory=list)
+    # 仅供本轮日志和评测使用，不将查询参数、缓存或计数写入快照。
+    tool_metrics: dict[str, int] = dc_field(default_factory=dict)
     evidence: list[str] = dc_field(default_factory=list)
 
     headline: str | None = None

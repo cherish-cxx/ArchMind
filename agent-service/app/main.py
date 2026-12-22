@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -42,6 +43,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     P3 新增 `llm_client` —— 和 java_client 同样的理由，同理同理，挂在同一个地方。
     """
     # 服务器刚启动先跑这里：创建java客户端，llm客户端，并塞到app.state全局储物盒，此时还没有对发开放接口，用户请求进不来
+    # Uvicorn 默认只给自身配 handler。单独打开轮次和工具日志，不放开 HTTP 查询串。
+    for name in ("app.core.tool_policy", "app.core.agent_loop"):
+        log = logging.getLogger(name)
+        if not log.hasHandlers():
+            log.addHandler(logging.StreamHandler())
+        if log.level == logging.NOTSET:
+            log.setLevel(logging.INFO)
+    for name in ("httpx", "httpcore"):
+        log = logging.getLogger(name)
+        if log.getEffectiveLevel() < logging.WARNING:
+            log.setLevel(logging.WARNING)
     app.state.java_client = JavaClient()
     app.state.llm_client = LLMClient()
     # R5：MySQL 是真相，Redis 是热缓存。门面把两层藏起来，路由只认 ConversationStore。

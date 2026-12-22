@@ -15,9 +15,13 @@
 """
 
 import logging
+import socket
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, TypeVar
 
 import httpx
+from pydantic import ValidationError
 
 from app.config import INTERNAL_TOKEN_HEADER, settings
 from app.models.capability import CapabilityCardPage
@@ -90,13 +94,93 @@ class InternalAuthError(JavaClientError):
 
 
 class ToolTransportError(JavaClientError):
-    """没能拿到一个合法信封：连不上 / 超时 / 非 200 非 401。
+    """一次请求的传输事实。上层按调用场景决定是否重发，不解析异常文案。"""
 
-    P3 由循环接住，转成降级答复（C2）。
-    """
+    def __init__(
+        self,
+        message: str = "工具请求失败",
+        *,
+        kind: str = "unknown",
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+class ToolContractError(JavaClientError):
+    """拿到了响应，但无法按约定格式读取。禁止将原始响应带入错误消息。"""
+
+    def __init__(self, message: str = "工具响应格式异常", *, kind: str = "invalid_dto") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _retry_after(value: str | None) -> float | None:
+    """只接受非负整数秒或 HTTP 日期，避免无效的限流提示被当作立即重试。"""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.isascii() and raw.isdigit():
+        return float(raw)
+    try:
+        target = parsedate_to_datetime(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    # 旧式 asctime 日期没有时区，HTTP 约定使用 GMT。
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=UTC)
+    return max(0.0, (target - datetime.now(UTC)).total_seconds())
+
+
+def _transport_kind(error: httpx.TransportError) -> str:
+    if isinstance(error, httpx.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(error, httpx.ReadTimeout):
+        return "read_timeout"
+    if isinstance(error, httpx.WriteTimeout):
+        return "write_timeout"
+    if isinstance(error, httpx.PoolTimeout):
+        return "pool_timeout"
+
+    # HTTPX 可能把证书错误和临时网络故障都包装成 ConnectError。
+    # 仅依据底层异常类型和错误码辨认具体原因，无可靠信号时保持 unknown。
+    cause: BaseException | None = error
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, ConnectionResetError):
+            return "connection_reset"
+        if isinstance(error, httpx.ConnectError) and (
+            isinstance(cause, ConnectionRefusedError)
+            or isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+        ):
+            return "connect_error"
+        cause = cause.__cause__ or cause.__context__
+    return "unknown"
 
 
 TModel = TypeVar("TModel")
+
+
+def _decode_json(response: httpx.Response) -> Any:
+    # 深层嵌套可能超出 JSON 解码器的递归上限。只在这一处捕获，避免掩盖程序错误。
+    try:
+        return response.json()
+    except (ValueError, RecursionError) as exc:
+        raise ToolContractError(kind="invalid_json") from exc
+
+
+def _decode_envelope(
+    response: httpx.Response, envelope: type[ToolEnvelope[TModel]]
+) -> ToolEnvelope[TModel]:
+    payload = _decode_json(response)
+    try:
+        return envelope.model_validate(payload)
+    except ValidationError as exc:
+        raise ToolContractError(kind="invalid_dto") from exc
 
 
 class JavaClient:
@@ -218,7 +302,7 @@ class JavaClient:
         if after_uid:
             params["afterUid"] = after_uid
         resp = await self._send("GET", _PATH_CLASSES_PAGE, params=params)
-        return ToolEnvelope[ClassPage].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[ClassPage])
 
     async def class_cards_page(
         self, project_id: int, after_uid: str | None = None, limit: int = DEFAULT_PAGE_SIZE
@@ -231,7 +315,7 @@ class JavaClient:
         if after_uid:
             params["afterUid"] = after_uid
         resp = await self._send("GET", _PATH_CLASSES_CARDS, params=params)
-        return ToolEnvelope[ClassCardPage].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[ClassCardPage])
 
     async def capability_cards_page(
         self, project_id: int, after_uid: str | None = None, limit: int = DEFAULT_PAGE_SIZE
@@ -246,15 +330,20 @@ class JavaClient:
         if after_uid:
             params["afterUid"] = after_uid
         resp = await self._send("GET", _PATH_CAPABILITY_CARDS, params=params)
-        return ToolEnvelope[CapabilityCardPage].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[CapabilityCardPage])
 
     async def describe_status(self, project_id: int) -> DescribeStatus:
         """描述覆盖情况。只有 `pending == 0` 且分析完成才允许建索引。"""
         resp = await self._send("GET", _PATH_DESCRIBE_STATUS, params={"projectId": project_id})
-        payload = resp.json()
+        payload = _decode_json(resp)
+        if not isinstance(payload, dict):
+            raise ToolContractError(kind="invalid_dto")
         if payload.get("code") != 0 or payload.get("data") is None:
-            raise JavaClientError(f"describe/status 失败: {payload.get('message')}")
-        return DescribeStatus.model_validate(payload["data"])
+            raise JavaClientError("describe/status 查询失败")
+        try:
+            return DescribeStatus.model_validate(payload["data"])
+        except ValidationError as exc:
+            raise ToolContractError(kind="invalid_dto") from exc
 
     # ── R7：项目说明（MCP brief） ──────────────────────────────────────────
 
@@ -272,21 +361,21 @@ class JavaClient:
             _PATH_BRIEF,
             params={"projectId": project_id, "target": target},
         )
-        return ToolEnvelope[BriefResponse].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[BriefResponse])
 
     # ── R9：领域/能力两级下钻 ──────────────────────────────────────────────
 
     async def list_domains(self, project_id: int) -> ToolEnvelope[list[DomainSummary]]:
         """全部业务领域一句话摘要。领域 uid 只用于导航，不可引用。"""
         resp = await self._send("GET", _PATH_DOMAINS, params={"projectId": project_id})
-        return ToolEnvelope[list[DomainSummary]].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[list[DomainSummary]])
 
     async def get_domain(self, project_id: int, area_uid: str) -> ToolEnvelope[DomainDetail]:
         """单个领域详情：领域摘要 + 能力清单 + 跨领域调用。"""
         resp = await self._send(
             "GET", _PATH_DOMAIN, params={"projectId": project_id, "areaUid": area_uid}
         )
-        return ToolEnvelope[DomainDetail].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[DomainDetail])
 
     async def list_capabilities(
         self, project_id: int, area_uid: str | None = None, limit: int = 40
@@ -296,7 +385,7 @@ class JavaClient:
         if area_uid:
             params["areaUid"] = area_uid
         resp = await self._send("GET", _PATH_CAPABILITIES, params=params)
-        return ToolEnvelope[list[CapabilitySummary]].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[list[CapabilitySummary]])
 
     async def get_capability(
         self, project_id: int, capability_uid: str
@@ -311,7 +400,7 @@ class JavaClient:
             _PATH_CAPABILITY,
             params={"projectId": project_id, "capabilityUid": capability_uid},
         )
-        return ToolEnvelope[CapabilityDetail].model_validate(resp.json())
+        return _decode_envelope(resp, ToolEnvelope[CapabilityDetail])
 
     # ── 唯一的 HTTP 出口 ────────────────────────────────────────────────────
     # 这里是Java client的唯一HTTP出口，所有工具方法全部复用这个发送方法完成网络请求
@@ -331,7 +420,7 @@ class JavaClient:
         # projectId 由 Java 注入，不是用户身份 —— 内部接口不收 JWT，租户边界靠这个字段守
         body = {"projectId": project_id, "args": args}
         resp = await self._send("POST", path, json=body)
-        return envelope.model_validate(resp.json())
+        return _decode_envelope(resp, envelope)
 
     async def _send(
         self,
@@ -343,21 +432,25 @@ class JavaClient:
     ) -> httpx.Response:
         """所有内部接口共用的发送与错误分类。"""
         try:
-            resp = await self._client.request(method, path, json=json, params=params)
-        except httpx.TransportError as e:
-            # 连不上 / 超时 / 连接被重置 —— 都没拿到信封
-            logger.warning("工具调用失败 %s %s: %s", method, path, e)
-            raise ToolTransportError(f"{path} 调用失败: {e}") from e
-        # 401 说明两边共享密钥对不上，这是配置错误，必须炸出来
-        if resp.status_code == 401:
-            logger.error("内部接口鉴权失败 path=%s —— 查两边 INTERNAL_TOKEN 是否一致", path)
-            raise InternalAuthError(
-                "Java 侧拒绝鉴权（401）：INTERNAL_TOKEN 与 application.yml 不一致"
-            )
-        if resp.status_code != 200:
-            logger.warning("工具调用返回 HTTP %s path=%s", resp.status_code, path)
-            raise ToolTransportError(
-                f"{path} 返回 HTTP {resp.status_code}: {resp.text[:200]}"
-            )
-        # ★ 200 + ok:false 也走正常路径 —— 那是业务结果，交给调用方按 ok 分支
-        return resp
+            # 先看状态码。若让 HTTPX 预读错误正文，损坏的 gzip 会掩盖 401 或 503。
+            async with self._client.stream(method, path, json=json, params=params) as resp:
+                if resp.status_code == 401:
+                    logger.error("内部接口鉴权失败，请检查两端的内部鉴权配置")
+                    raise InternalAuthError("Java 侧拒绝鉴权（401）")
+                if resp.status_code != 200:
+                    logger.warning("工具请求失败 method=%s status=%s", method, resp.status_code)
+                    raise ToolTransportError(
+                        f"工具请求返回 HTTP {resp.status_code}",
+                        kind="http",
+                        status_code=resp.status_code,
+                        retry_after=_retry_after(resp.headers.get("Retry-After")),
+                    )
+                # 200 + ok:false 也是有效信封，保留正文供调用方在流关闭后解析。
+                await resp.aread()
+                return resp
+        except httpx.DecodingError as exc:
+            raise ToolContractError(kind="invalid_encoding") from exc
+        except httpx.TransportError as exc:
+            kind = _transport_kind(exc)
+            logger.warning("工具请求失败 method=%s kind=%s", method, kind)
+            raise ToolTransportError(kind=kind) from exc

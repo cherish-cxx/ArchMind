@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12 / FastAPI / SQLAlchemy 2.0 async / Alembic / MySQL 8 / pytest（集成测试 `AGENT_TEST_MYSQL=1`）
 
-**Spec:** [2026-12-14-foundation-architecture-directions.md](../2026-12-14-foundation-architecture-directions.md)「二、持久化」+「十一」（供移植基线，本文档是重新定案的最终 schema，十一节的 MySQL 加 4 列方案已回撤）、LangGraph `checkpoints` 表结构（`(thread_id, checkpoint_ns, checkpoint_id)` 复合主键 + `parent_checkpoint_id` 指针，见本文档 Global Constraints 引用的源码行为）
+**设计依据**见 [Agent 地基改造指南第十一节](../../../agent-service/2026-12-14-foundation-architecture-directions.md#snapshot-contract)。本计划保留持久化实现过程，早期讨论见 [12 月 14 日原稿](2026-12-14-foundation-architecture-directions.md)。
 
 ## Global Constraints
 

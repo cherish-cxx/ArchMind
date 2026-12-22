@@ -54,6 +54,9 @@ class ToolSpec:
     description: str
     #: 参数的 JSON Schema，同时是 `args.normalize_args` 的唯一依据。
     input_schema: dict[str, Any]
+    #: 结果可复用与请求可重发分别声明。新增工具须先明确副作用。
+    cacheable: bool = False
+    retry_safe: bool = False
 
 
 # ==================== 九个执行体 ====================
@@ -160,6 +163,7 @@ TOOLS: dict[str, ToolSpec] = {
             "问具体流程或某个类时不要用。"
         ),
         input_schema=TOOL_SCHEMAS["overview"],
+        cacheable=True, retry_safe=True,
     ),
     "classes": ToolSpec(
         "classes", _classes, needs_anchor=False,
@@ -169,6 +173,7 @@ TOOLS: dict[str, ToolSpec] = {
             "要看实现时改用 method-body。"
         ),
         input_schema=TOOL_SCHEMAS["classes"],
+        cacheable=True, retry_safe=True,
     ),
     "class-relations": ToolSpec(
         "class-relations", _class_relations, needs_anchor=True,
@@ -178,6 +183,7 @@ TOOLS: dict[str, ToolSpec] = {
             "limit 是每个关系列表各自的上限。想沿业务流程逐层往下看时改用 call-chain。"
         ),
         input_schema=TOOL_SCHEMAS["class-relations"],
+        cacheable=True, retry_safe=True,
     ),
     "call-chain": ToolSpec(
         "call-chain", _call_chain, needs_anchor=True,
@@ -189,6 +195,7 @@ TOOLS: dict[str, ToolSpec] = {
             "只想看某段代码实现时改用 method-body。"
         ),
         input_schema=TOOL_SCHEMAS["call-chain"],
+        cacheable=True, retry_safe=True,
     ),
     "method-body": ToolSpec(
         "method-body", _method_body, needs_anchor=True,
@@ -199,6 +206,7 @@ TOOLS: dict[str, ToolSpec] = {
             "只想知道谁调用谁时不要用，改用 call-chain。"
         ),
         input_schema=TOOL_SCHEMAS["method-body"],
+        cacheable=True, retry_safe=True,
     ),
     # ── R9：领域/能力两级下钻 ─────────────────────────────────────────────
     "list-domains": ToolSpec(
@@ -209,6 +217,7 @@ TOOLS: dict[str, ToolSpec] = {
             "已经知道领域 uid、要看该领域能力时改用 get-domain。"
         ),
         input_schema=TOOL_SCHEMAS["list-domains"],
+        cacheable=True, retry_safe=True,
     ),
     "get-domain": ToolSpec(
         "get-domain", _get_domain, needs_anchor=False,
@@ -218,6 +227,7 @@ TOOLS: dict[str, ToolSpec] = {
             "需要某个能力的成员与调用细节时改用 get-capability。"
         ),
         input_schema=TOOL_SCHEMAS["get-domain"],
+        cacheable=True, retry_safe=True,
     ),
     "list-capabilities": ToolSpec(
         "list-capabilities", _list_capabilities, needs_anchor=False,
@@ -228,6 +238,7 @@ TOOLS: dict[str, ToolSpec] = {
             "已经知道能力 uid、要看详情时改用 get-capability。"
         ),
         input_schema=TOOL_SCHEMAS["list-capabilities"],
+        cacheable=True, retry_safe=True,
     ),
     "get-capability": ToolSpec(
         "get-capability", _get_capability, needs_anchor=False,
@@ -237,6 +248,7 @@ TOOLS: dict[str, ToolSpec] = {
             "它不是类 uid。要看具体源码实现时再调 method-body。"
         ),
         input_schema=TOOL_SCHEMAS["get-capability"],
+        cacheable=True, retry_safe=True,
     ),
 }
 
