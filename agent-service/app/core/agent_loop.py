@@ -40,14 +40,15 @@ from app.core.llm import (
 from app.core.turn_support import (
     memory_trigger,
     recall_memories,
-    remember_explicit,
+    stage_explicit,
     retrieve,
     suggestions,
     ui_commands_for,
 )
-from app.core.memory import MemoryService
+from app.core.memory import MemoryService, PROMPT_MEMORY_LIMIT
 from app.core.prompt import (
     agent_system,
+    render_profile,
     render_candidates,
     render_capabilities,
     bound_tool_content,
@@ -288,8 +289,7 @@ async def run_agent_turn(
     `on_step` 是**观察者**，不是控制点：它只能看到步骤，不能改变循环走向。
     回调抛异常会被吞掉并记日志 —— 推流断了不该让整轮回答失败。
 
-    记忆触发规则在 `memory.should_recall`，写入走 `explicit_draft` →
-    `MemoryService.remember`。会话结算蒸馏不在这里：那是后台任务扫 MySQL。
+    记忆触发规则在 `memory.should_recall`，显式草稿在会话事务内写入。会话结算蒸馏不在这里：那是后台任务扫 MySQL。
     """
     ctx.begin_turn(message)
     started = time.perf_counter()
@@ -358,6 +358,17 @@ async def _investigate(
         {"role": "system", "content": agent_system(ctx, ctx.turn.memory_hits)},
         *ctx.to_llm_messages(),
     ]
+
+    if memory is not None and memory.enabled:
+        try:
+            profile = await memory.profile_context(ctx.user_id, ctx.project_id)
+            if profile:
+                messages[0]["content"] += render_profile(profile)
+        except Exception:
+            logger.warning("画像读取失败，本轮跳过画像", exc_info=True)
+        ids = [h.id for h in ctx.turn.memory_hits[:PROMPT_MEMORY_LIMIT]]
+        if ids:
+            await memory.mark_used(ids)
 
     findings = _Findings(_seed_known(ctx, ctx.turn.retrieval), messages)
     evidence, envelopes = findings.evidence, findings.envelopes
@@ -744,13 +755,8 @@ async def _respond_answer(
     nav_commands: list[UICmd],
     memory: MemoryService | None,
 ) -> AgentResponse:
-    # 显式"记住…"要在落库**之前**写，否则 ctx.messages 里那条回答会少一行确认。
-    # ★ 顺序不能反：`explicit_draft` 要从 `ctx.turn.evidence` 里挑 subject，
-    #   证据没先落进去，这条"记住"就会被静默丢掉。
     ctx.turn.evidence = sorted(evidence)
-    note = await _write_memory(ctx, message, explanation, _graph_rev(envelopes), memory)
-    if note:
-        explanation.message = f"{explanation.message}\n\n{note}"
+    stage_explicit(ctx, message, _graph_rev(envelopes), memory, explanation.headline)
 
     # 有能产图的工具就用它推出来的命令；一个都没有时才用 navigate 留下的那条。
     commands = _ui_commands_for_all(envelopes, ctx) or nav_commands
@@ -785,13 +791,7 @@ async def _template_response(
     text = f"（本轮没能生成结构化讲解，以下是已经查到的结果）{body}"
 
     ctx.turn.evidence = sorted(evidence)
-    note = await _write_memory(
-        ctx, message,
-        ExplainResult(message=text, citations=citations, degraded=True),
-        _graph_rev(envelopes), memory,
-    )
-    if note:
-        text = f"{text}\n\n{note}"
+    stage_explicit(ctx, message, _graph_rev(envelopes), memory)
 
     graph = _merge_graph(envelopes)
     commands = _ui_commands_for_all(envelopes, ctx) or nav_commands
@@ -822,18 +822,6 @@ async def _template_response(
                   graph_rev=_graph_rev(envelopes), latency_ms=_ms(started)),
     )
 
-
-async def _write_memory(
-    ctx: AgentContext,
-    message: str,
-    explanation: ExplainResult,
-    graph_rev: int,
-    memory: MemoryService | None,
-) -> str | None:
-    """显式记忆的写入。记忆是附加路径：没开、没触发词、写失败，一律返回 None。"""
-    if memory is None or not memory.enabled:
-        return None
-    return await remember_explicit(ctx, message, explanation, graph_rev, memory)
 
 
 def _record_answer(

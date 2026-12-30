@@ -105,25 +105,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.distill_task = asyncio.create_task(
         app.state.memory_distiller.run_forever()
     )
+    app.state.memory_index_task = asyncio.create_task(app.state.memory_service.run_indexer())
     # 把控制权交给FastAPI，服务正式上线，开始监听端口，接收HTTP请求
-    yield
-    # 清理代码：先停索引任务，再释放各客户端
-    app.state.distill_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await app.state.distill_task
-    await app.state.memory_distiller.aclose()
-    await app.state.indexer.aclose()
-    await app.state.capability_indexer.aclose()
-    await app.state.java_client.aclose()
-    await app.state.llm_client.aclose()
-    await app.state.context_store.aclose()
-    await app.state.embed_client.aclose()
-    await app.state.qdrant.aclose()
-    await app.state.capability_qdrant.aclose()
-    # memory_repo 和 conversation_repo 共用 Database，不重复 dispose
-    await app.state.memory_store.aclose()
-    await app.state.index_store.aclose()
-    await app.state.capability_index_store.aclose()
+    try:
+        yield
+    finally:
+        # 清理代码：先停索引任务，再释放各客户端
+        app.state.memory_index_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await app.state.memory_index_task
+        app.state.distill_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await app.state.distill_task
+        await app.state.memory_distiller.aclose()
+        await app.state.indexer.aclose()
+        await app.state.capability_indexer.aclose()
+        await app.state.java_client.aclose()
+        await app.state.llm_client.aclose()
+        await app.state.context_store.aclose()
+        await app.state.embed_client.aclose()
+        await app.state.qdrant.aclose()
+        await app.state.capability_qdrant.aclose()
+        # memory_repo 和 conversation_repo 共用 Database，不重复 dispose
+        await app.state.memory_store.aclose()
+        await app.state.index_store.aclose()
+        await app.state.capability_index_store.aclose()
 
 
 app = FastAPI(title="ArchMind Agent Service", version="0.1.0", lifespan=lifespan)

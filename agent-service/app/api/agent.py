@@ -225,6 +225,8 @@ async def ask(
     except (InternalAuthError, LLMNotConfiguredError) as exc:
         raise HTTPException(status_code=500, detail=_terminal_error(exc)) from None
     persisted = await store.commit_turn(ctx, req.user_id, req.project_id)
+    if persisted and ctx.turn.memory_draft is not None:
+        response.message = ctx.turn.answer_message
     if response.meta is not None:
         response.meta.persist_failed = not persisted
     # 循环不知道 conversation_id 是新生成的还是回传的（那是路由层的事），所以在这里补上
@@ -271,6 +273,8 @@ async def ask_stream(
                 ctx, req.message, java, llm, retriever, memory, on_step=emit_step
             )
             persisted = await store.commit_turn(ctx, req.user_id, req.project_id)
+            if persisted and ctx.turn.memory_draft is not None:
+                response.message = ctx.turn.answer_message
             if response.meta is not None:
                 response.meta.persist_failed = not persisted
             response.conversation_id = conversation_id
@@ -597,11 +601,10 @@ async def evict(req: EvictRequest, request: Request,
         await request.app.state.capability_indexer.delete_project(req.project_id)
     except Exception:
         logger.warning("清理能力索引失败 projectId=%s", req.project_id, exc_info=True)
-    # R5：记忆随项目一起清。先删索引点再删行 —— 行删了点还在的话，
-    # 过滤条件再怎么错也查不到已删项目的记忆。
+    # 数据库清理不能依赖向量服务可用。残留点也无法通过数据库回查。
+    await request.app.state.memory_repo.purge_project(req.project_id)
     try:
         await request.app.state.memory_store.delete_project(req.project_id)
-        await request.app.state.memory_repo.purge_project(req.project_id)
     except Exception:
-        logger.warning("清理记忆失败 projectId=%s", req.project_id, exc_info=True)
+        logger.warning("清理记忆向量失败 projectId=%s", req.project_id, exc_info=True)
     return {"ok": True, "note": f"已清理 {n} 个会话 Context"}

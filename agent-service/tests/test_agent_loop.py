@@ -439,6 +439,16 @@ async def test_memory_hits_go_into_system_prompt():
     assert "上次说过：下单先到 Controller" in system
     assert memory.recall_calls, "冷启动应该触发召回"
     assert len(context.turn.memory_hits) == 1
+    assert memory.used == [context.turn.memory_hits[0].id]
+
+
+async def test_profile_with_focus_without_vector_recall():
+    memory = FakeMemory()
+    memory.profile = '{"role":"我是学生"}'
+    llm = FakeLLM([reply(tool_call("a1", "answer", ANSWER_ARGS))])
+    await run_agent_turn(focused(), "这里怎么调用", FakeJava(ok_overview()), llm, memory=memory)
+    assert "我是学生" in llm.calls[0]["messages"][0]["content"]
+    assert not memory.recall_calls and not memory.used
 
 
 async def test_memory_absent_keeps_prompt_unchanged():
@@ -450,7 +460,7 @@ async def test_memory_absent_keeps_prompt_unchanged():
     assert "记忆参考" not in llm.calls[0]["messages"][0]["content"]
 
 
-async def test_explicit_remember_is_written_before_answer():
+async def test_explicit_remember_only_stages_draft():
     memory = FakeMemory()
     llm = FakeLLM([
         reply(tool_call("c1", "call-chain", {"uid": ORDER_CONTROLLER})),
@@ -462,20 +472,21 @@ async def test_explicit_remember_is_written_before_answer():
         FakeJava(ok_chain()), llm, memory=memory,
     )
 
-    assert memory.remembered, "命中「记住」且有 evidence，就该写一条"
-    assert "已记住" in resp.message
-    # 确认行必须一起进对话记录 —— 否则下一轮模型不知道自己记过
-    assert "已记住" in context.turn.answer_message
+    assert memory.remembered == []
+    draft = context.turn.memory_draft
+    assert draft.subject_uids and draft.source_turn_no is None
+    assert "已保存" not in resp.message == context.turn.answer_message
 
 
-async def test_explicit_remember_needs_evidence():
-    """光说「记住」但本轮没查任何东西 —— 挑不出 subject，不写。"""
+async def test_explicit_remember_without_evidence_keeps_user_text():
     memory = FakeMemory()
     llm = FakeLLM([reply(tool_call("a1", "answer", ANSWER_ARGS))])
     context = ctx()
     await run_agent_turn(context, "记住 OrderServiceImpl 是下单主流程",
                          FakeJava(ok_overview()), llm, memory=memory)
 
+    assert context.turn.memory_draft.text == "OrderServiceImpl 是下单主流程"
+    assert context.turn.memory_draft.subject_uids == ()
     assert memory.remembered == []
 
 

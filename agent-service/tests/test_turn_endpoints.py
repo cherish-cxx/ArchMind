@@ -88,3 +88,68 @@ async def test_client_disconnect_cancels_active_query_and_does_not_commit():
     assert cancelled.is_set()
     java.overview.assert_awaited_once()
     store.commit_turn.assert_not_awaited()
+
+
+async def test_stream_started_first_commits_after_plain_with_actual_sources(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from app.models.context import AgentContext
+    from app.store.conversation_repo import ConversationRepo
+    from app.store.conversation_store import ConversationStore
+    from app.store.memory_repo import MemoryRepo
+    from app.store.orm import Conversation, Turn, ContextSnapshot
+    from fakes import FakeMemory
+
+    db, session = MagicMock(), MagicMock()
+    db.session.return_value.__aenter__.return_value = session
+    session.flush = AsyncMock()
+    conversation = Conversation(id="c1", user_id=1, project_id=7, turn_count=3)
+    session.execute = AsyncMock()
+    for_query = [conversation, 3, conversation, 4]
+    session.execute.side_effect = [
+        MagicMock(**{"scalar_one_or_none.return_value": v}) for v in for_query
+    ]
+    save = AsyncMock(return_value=(None, "inserted"))
+    monkeypatch.setattr(MemoryRepo, "upsert_in_session", save)
+    store = ConversationStore(AsyncMock(), ConversationRepo(db))
+    ctx = AgentContext(conversation_id="c1", user_id=1, project_id=7)
+    ctx.budget.turns = 3
+    store.load_or_none = AsyncMock(side_effect=lambda *args: ctx.model_copy(deep=True))
+    llm = FakeLLM([reply(tool_call("a", "answer", {"message": "回答"}))] * 2)
+    args = (FakeJava(), llm, store, None, FakeMemory())
+
+    stream = await ask_stream(
+        AskRequest(**_payload(conversationId="c1", message="记住 服务A走缓存")), *args,
+    )
+    plain = await ask(
+        AskRequest(**_payload(conversationId="c1", message="记住 服务B走数据库")), *args,
+    )
+    raw = "".join([frame async for frame in stream.body_iterator])
+    answers = [v["message"] for k, v in parse_sse(raw.splitlines()) if k == "answer"]
+    assert len(answers) == 1
+    assert [(call.args[3].text, call.args[3].source_turn_no) for call in save.await_args_list] == [
+        ("服务B走数据库", 4), ("服务A走缓存", 5),
+    ]
+    rows = [c.args[0] for c in session.add.call_args_list]
+    turns = [row for row in rows if isinstance(row, Turn)]
+    snapshots = [row for row in rows if isinstance(row, ContextSnapshot)]
+    for i, answer in enumerate([plain.message, *answers]):
+        assert "已保存" in answer
+        assert turns[i].memory_distilled_at is None
+        assert answer == turns[i].answer_message == turns[i].transcript_json[-1]["content"]
+        assert answer == snapshots[i].state_json["messages"][-1]["content"]
+        assert answer == store._redis.save.await_args_list[i].args[0].messages[-1].content
+
+
+async def test_evict_clears_project_even_if_qdrant_is_down():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.api.agent import evict
+
+    state = SimpleNamespace(indexer=AsyncMock(), capability_indexer=AsyncMock(),
+                            memory_repo=AsyncMock(), memory_store=AsyncMock())
+    state.memory_store.delete_project.side_effect = TimeoutError
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    result = await evict(SimpleNamespace(project_id=42), request, AsyncMock())
+    assert result["ok"]
+    state.memory_repo.purge_project.assert_awaited_once_with(42)

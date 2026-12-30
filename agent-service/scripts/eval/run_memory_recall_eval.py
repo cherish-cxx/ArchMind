@@ -95,7 +95,7 @@ async def run(args) -> dict:
         results = []
         for case in data["cases"]:
             hits = await service.recall(
-                args.user_id, args.project_id, case["question"], k=args.top_k
+                args.user_id, args.project_id, case["question"], graph_rev=7, k=args.top_k
             )
             keys = [key_by_id.get(h.id) for h in hits]
             expected = case["expectKey"]
@@ -137,7 +137,7 @@ async def run(args) -> dict:
             # 图谱翻版：旧 rev 的事实必须从召回里消失
             await service.mark_stale(args.project_id, case["staleRev"])
             stale_hits = await service.recall(
-                args.user_id, args.project_id, case["question"], k=args.top_k
+                args.user_id, args.project_id, case["question"], graph_rev=case["staleRev"], k=args.top_k
             )
             stale_keys = [key_by_id.get(h.id) for h in stale_hits]
 
@@ -156,7 +156,7 @@ async def run(args) -> dict:
             key_by_id[row.id] = seed["key"]
 
             revived_hits = await service.recall(
-                args.user_id, args.project_id, case["question"], k=args.top_k
+                args.user_id, args.project_id, case["question"], graph_rev=case["reviveRev"], k=args.top_k
             )
             revived_keys = [key_by_id.get(h.id) for h in revived_hits]
 

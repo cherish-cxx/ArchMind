@@ -496,8 +496,16 @@ class FakeMemory:
         self.enabled = True
         self.recall_calls: list[tuple[int, int, str]] = []
         self.remembered: list = []
+        self.profile = ""
+        self.used = []
 
-    async def recall(self, user_id: int, project_id: int, query: str, *, k=None) -> list:
+    async def profile_context(self, user_id, project_id):
+        return self.profile
+
+    async def mark_used(self, ids):
+        self.used.extend(ids)
+
+    async def recall(self, user_id: int, project_id: int, query: str, *, k=None, graph_rev=None) -> list:
         self.recall_calls.append((user_id, project_id, query))
         return list(self.hits)
 

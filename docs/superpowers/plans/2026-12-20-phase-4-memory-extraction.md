@@ -1,6 +1,6 @@
 # ArchMind 阶段四 · 记忆提取
 
-2026-12-21 更新 · 4A、4B 已实现并通过隔离 MySQL 验证。4C、4D 保留为计划。对应[地基改造指南第四节](../../../agent-service/2026-12-14-foundation-architecture-directions.md#memory-write)。下文的代码链接直接指向仓库文件。
+2026-12-21 更新 · 4A、4B 已实现并通过隔离 MySQL 验证。4C–4E 依照[新版执行计划](2026-12-30-memory-write-recall-profile.md)。对应[地基改造指南第四节](../../../agent-service/2026-12-14-foundation-architecture-directions.md#memory-write)。下文的代码链接直接指向仓库文件。
 
 **用户已确认的回滚规则**　显式保存和后台提取的记忆，只要在回滚前已经写入，都继续保留，仍可供同一用户在同一项目中跨会话使用。回滚只改变后续提取可以读取的轮次。切换分支不删记忆、不隐藏记忆、不重置已消费标记。图版本变化、到期、容量淘汰仍独立生效。
 
@@ -113,28 +113,15 @@ assert await repo.load_undistilled_turns(_USER_ID, _PROJECT_ID, cid) == []
 
 <a id="c"></a>
 
-## 4C · “已记住”以问答提交成功为准
+## 4C · 显式记忆
 
-当前 [agent_loop.py](../../../agent-service/app/core/agent_loop.py) 的正常回答和模板回答都会先调用 [remember_explicit](../../../agent-service/app/core/turn_support.py)，再由 [两个问答入口](../../../agent-service/app/api/agent.py) 调 `commit_turn`。两个请求从第 3 轮同时开始，都能猜出 4，数据库实际可能发出 4 和 5。应把来源绑定放在发号之后。
-
-**建议选择同一 MySQL 事务内保存。** 先提交问答、再单独写记忆改动较小，但中间崩溃会丢失请求，并且历史里没有最终确认。现有 [app/main.py](../../../agent-service/app/main.py) 已让两个仓库共用 Database，可以复用 4B 的事务内 upsert。两个仓库仍须显式传递同一个 session。
-
-1. [ ] `explicit_draft` 继续负责触发词、正文和主体选择。正常及模板路径只生成待保存草稿，暂存于 [TurnArtifacts](../../../agent-service/app/models/context.py)，不猜轮号、不执行外部写入、不追加确认。偏好依据用户原话，技术结论按 4B 校验来源。模板降级时只接受用户明确给出的正文，不从降级模板自动生成事实。
-2. [ ] `_persist_round` 锁会话并发号后，以真实轮号和本轮实际落库的证据、版本验证草稿。建议用数据库保存点隔离可恢复的记忆写入错误。记忆行写入成功后，在准备持久化的副本上追加确认，**再构建** `answer_message`、`transcript_json` 和快照。现有 `build_turn_payload` 在发号前执行，需调整顺序。文案由 core 生成，store 只处理模型和事务。
-3. [ ] 外层提交成功后才把最终文本同步给返回体和 Redis。普通与 SSE 共用一次结算，SSE 只发一帧最终回答。保存点内可恢复的错误只取消记忆，正常保存问答。连接失效、死锁导致整个事务失败时，保留无确认的原回答并置 `persistFailed`。提交结果未知时不宣称成功，不自动重放整轮。
-4. [ ] “已记住”表示 MySQL 已保存。索引稍后可用，延迟不撤销确认。Redis 回填失败也不撤销提交。提交前取消不留半轮，提交后断连不补写第二份。记忆关闭、无触发或写入动作被忽略时不显示成功。
-
-**验收位置**　将 [test_agent_loop.py](../../../agent-service/tests/test_agent_loop.py) 中 `test_explicit_remember_is_written_before_answer` 改为断言只产生草稿。把成功确认移到 [test_turn_endpoints.py](../../../agent-service/tests/test_turn_endpoints.py)、[test_ask_stream.py](../../../agent-service/tests/test_ask_stream.py) 和真实仓库测试。对照响应、流水、重载快照与记忆来源。再让两个请求共用旧上下文，分别检查实际轮号。并发提问时是否拒绝基于旧上下文生成的回答属于会话并发策略，本阶段只保证记忆归属。
+[新版实施计划](2026-12-30-memory-write-recall-profile.md)统一处理真实来源、保存点和提交后确认。
 
 <a id="d"></a>
 
-## 4D · P0 召回时批量核验 MySQL
+## 4D · 召回与索引
 
-- [ ] [MemoryService.recall](../../../agent-service/app/core/memory.py) 只把向量返回的 ID 和排名作为候选。一次批量查询 MySQL，限定用户、项目、有效状态和到期时间。已知当前图版本时过滤版本不符的 FACT，偏好不受图版本影响。
-- [ ] 按原排名用数据库正文组装命中。缺失、失效或越权行不注入、不计使用次数。查库失败退回空记忆。记忆关闭或无命中时保持原提示词。
-- [ ] 模拟删点失败后向量仍为 active、MySQL 已 stale。验证提示词与 `mark_used` 都没有该 ID。另测跨租户、过期、文本更新、查库失败及偏好无版本。
-
-**范围限制。** 沿用现有 Redis 锁、数据库唯一键和向量写入方式。暂缓锁持有者校验、唯一键冲突专项重试、Outbox、后台补偿与对账。本期不建设独立的版本同步服务。MySQL 校验不能自动补齐缺失向量或发现尚未确认的图版本变化。
+[新版实施计划](2026-12-30-memory-write-recall-profile.md)增加有限索引补偿及 4E 结构化画像，保留原有 4A、4B 验收记录。
 
 ## 如何验收
 
@@ -167,6 +154,6 @@ try {
 **实施后的检查点**
 
 1. 4A、4B 在隔离 MySQL 运行分叉、限额、事务失败和重复提交用例。用 `asyncio.Event` 控制模型停在返回前，先完成回滚再放行。检查新写记忆数和旧分支新增消费标记都为 0。另测 head 不变但流水已消费时拒绝重复提交。反转顺序，让蒸馏先提交，回滚后显式与自动记忆都仍有效。
-2. 4C 在同一数据集分别走普通、SSE、正常和模板路径。写入成功的每条记忆都能按用户、项目、会话、轮号找到唯一问答，技术主体属于来源轮证据，偏好可以在无工具调用时保存。提交失败时成功确认数为 0。
+2. 4C 在同一数据集分别走普通、SSE、正常和模板路径。写入成功的每条记忆都能按用户、项目、会话、轮号找到唯一问答，显式输入不自动查证，偏好可以在无工具调用时保存。提交失败时成功确认数为 0。
 3. 4D 用受控候选和隔离 Qdrant 分别验证失效残留与跨租户隔离。核对最终提示词和使用计数。已有 [记忆评测脚本](../../../agent-service/scripts/eval/run_memory_eval.py) 用于检查召回回归，不能替代提取验收。
 4. 启用前另取带人工标注的多轮样本，核对事实文本、来源轮、漏提与冲突。统计每批模型调用数、写入成功数和失败原因。真实质量和成本以样本结果为准。回退时先关闭记忆开关，保留已写数据，不回滚已提交问答。

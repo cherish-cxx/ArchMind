@@ -7,9 +7,7 @@
 
 合在一个集合里，那条 `delete_other_revs` 会把所有记忆一起删掉。
 
-失效即删点：MySQL 行只在 `active` 时应该出现在这里，调用方在状态迁移后
-删掉对应 point。过滤条件漏写一次就会把失效记忆召回进 prompt，删点让这件事
-在物理上不可能。
+失效后异步删点，清理完成前仍由 MySQL 批量回查拦截失效候选。
 """
 
 import logging
@@ -68,9 +66,7 @@ class MemoryStore:
         for field, schema in (
             ("userId", PayloadSchemaType.INTEGER),
             ("projectId", PayloadSchemaType.INTEGER),
-            ("type", PayloadSchemaType.KEYWORD),
             ("status", PayloadSchemaType.KEYWORD),
-            ("primarySubjectUid", PayloadSchemaType.KEYWORD),
         ):
             try:
                 await self._client.create_payload_index(
@@ -123,7 +119,7 @@ class MemoryStore:
             query=FusionQuery(fusion=Fusion.RRF),
             query_filter=flt,
             limit=limit or settings.memory_top_k,
-            with_payload=True,
+            with_payload=["memoryId"],
         )
         return resp.points
 

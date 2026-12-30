@@ -28,7 +28,7 @@ import redis.asyncio
 from app.config import settings
 from app.core.llm import Completer, LLMError
 from app.core.memory import MemoryService
-from app.core.memory_extraction import build_distill_messages, parse_memories
+from app.core.memory_extraction import build_distill_messages, parse_memories, parse_profile_updates
 from app.store.conversation_repo import ConversationRepo
 from app.store.distillation_repo import DistillationRepo
 
@@ -121,12 +121,13 @@ class MemoryDistiller:
             drafts = parse_memories(
                 raw.text, turns=turns, conversation_id=conversation_id,
             )
+            updates = parse_profile_updates(raw.text, turns=turns)
         except (LLMError, ValueError) as exc:
             logger.warning("蒸馏失败，保留待重试 cid=%s reason=%s",
                            conversation_id, type(exc).__name__)
             return False
 
-        changes = await self._batches.commit_batch(batch, drafts)
+        changes = await self._batches.commit_batch(batch, drafts, updates)
         if changes is None:
             logger.info("会话分支或待消费批次已变化，跳过 cid=%s", conversation_id)
             return False

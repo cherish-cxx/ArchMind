@@ -343,3 +343,135 @@ async def test_load_stale_redis_refreshes_from_mysql(repo):
     got = await store.load_or_none(_USER_ID, _PROJECT_ID, cid)
     assert got is not None and got.budget.turns == 3   # 对齐到 MySQL 最新 3 轮
     assert cs.peek(_PROJECT_ID, cid).budget.turns == 3   # 且回填进 Redis
+
+
+@pytest.mark.parametrize("failure", ["savepoint", "outer", "cancel", "redis", "ignored"])
+async def test_explicit_commit_publication_boundary(monkeypatch, failure):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.models.memory import MemoryDraft, MemoryTrust, MemoryType
+    from app.store.conversation_store import ConversationStore
+    from app.store.memory_repo import MemoryRepo
+
+    db, session, cache = MagicMock(), MagicMock(), AsyncMock()
+    db.session.return_value.__aenter__.return_value = session
+    session.execute = AsyncMock()
+    session.execute.return_value = MagicMock(**{"scalar_one_or_none.return_value": None})
+    session.flush = AsyncMock()
+    save = AsyncMock(return_value=(None, "ignored" if failure == "ignored" else "inserted"))
+    monkeypatch.setattr(MemoryRepo, "upsert_in_session", save)
+    if failure == "savepoint":
+        save.side_effect = ValueError("recoverable")
+    if failure == "outer":
+        session.begin.return_value.__aexit__.side_effect = RuntimeError("commit failed")
+    if failure == "cancel":
+        save.side_effect = asyncio.CancelledError()
+    if failure == "redis":
+        cache.save.side_effect = TimeoutError()
+    ctx = _ctx("c_test")
+    ctx.begin_turn("记住 订单走缓存")
+    ctx.append_answer("回答")
+    ctx.turn.answer_message = "回答"
+    ctx.turn.memory_draft = MemoryDraft(
+        type=MemoryType.FACT, text="订单走缓存", trust=MemoryTrust.EXPLICIT,
+    )
+    store = ConversationStore(cache, ConversationRepo(db))
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await store.commit_turn(ctx, _USER_ID, _PROJECT_ID)
+        assert session.begin.return_value.__aexit__.await_args.args[0] is asyncio.CancelledError
+    else:
+        assert await store.commit_turn(ctx, _USER_ID, _PROJECT_ID) == (failure != "outer")
+    if failure == "savepoint":
+        assert session.begin_nested.return_value.__aexit__.await_args.args[0] is ValueError
+    assert cache.save.await_count == int(failure not in {"outer", "cancel"})
+    assert ctx.turn.answer_message == ctx.messages[-1].content
+    assert ("已保存" in ctx.turn.answer_message) == (failure == "redis")
+
+
+@pytest.mark.parametrize("failure", ["savepoint", "outer", "cancel"])
+async def test_mysql_explicit_failures_leave_no_orphan_memory(repo, monkeypatch, failure):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from app.models.memory import MemoryDraft, MemoryTrust, MemoryType
+    from app.store.conversation_store import ConversationStore
+    from app.store.memory_repo import MemoryRepo
+    from app.store.orm import Memory
+
+    cid = "c_test_" + uuid.uuid4().hex
+    ctx = _ctx(cid)
+    ctx.begin_turn(f"记住 {cid} 走缓存")
+    ctx.append_answer("回答")
+    ctx.turn.answer_message = "回答"
+    ctx.turn.memory_draft = MemoryDraft(
+        type=MemoryType.FACT, text=f"{cid} 走缓存", trust=MemoryTrust.EXPLICIT,
+    )
+    upsert = MemoryRepo.upsert_in_session
+    flushed = False
+
+    async def inject(*args, **kwargs):
+        nonlocal flushed
+        result = await upsert(*args, **kwargs)
+        flushed = True
+        if failure == "savepoint":
+            raise ValueError("after memory insert")
+        if failure == "cancel":
+            raise asyncio.CancelledError()
+        return result
+
+    monkeypatch.setattr(MemoryRepo, "upsert_in_session", staticmethod(inject))
+    if failure == "outer":
+        # 序列化快照时失败，保存点已经释放。
+        def fail_snapshot(*args, **kwargs):
+            raise ValueError("snapshot failed")
+        monkeypatch.setattr(AgentContext, "model_dump", fail_snapshot)
+
+    store = ConversationStore(AsyncMock(), repo)
+    try:
+        if failure == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await store.commit_turn(ctx, _USER_ID, _PROJECT_ID)
+        else:
+            assert await store.commit_turn(ctx, _USER_ID, _PROJECT_ID) == (failure == "savepoint")
+        assert flushed and ctx.turn.answer_message == "回答"
+        async with repo.database.session() as s:
+            assert (await s.scalar(select(Memory.id).where(Memory.source_conversation_id == cid))) is None
+            answer = await s.scalar(select(Turn.answer_message).where(Turn.conversation_id == cid))
+            assert answer == ("回答" if failure == "savepoint" else None)
+    finally:
+        async with repo.database.session() as s, s.begin():
+            await s.execute(delete(Memory).where(Memory.source_conversation_id == cid))
+
+
+async def test_mysql_explicit_profile_with_real_turn(repo, monkeypatch):
+    from app.config import settings
+    from app.core.turn_support import stage_explicit
+    from app.store.orm import UserProfile
+    from app.store.profile_repo import load_profile
+    from fakes import FakeMemory
+
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    uid = uuid.uuid4().int % (2**60) + 10**12
+    ctx = _ctx("c_test_" + uuid.uuid4().hex)
+    try:
+        for number, message in enumerate(["记住我是学生", "记住以后先给源码"], 1):
+            ctx.begin_turn(message)
+            ctx.append_answer("回答")
+            ctx.turn.answer_message = "回答"
+            stage_explicit(ctx, message, 0, FakeMemory())
+            ctx.finish_turn("OK", 12)
+            assert await repo.commit_turn(ctx, uid, _PROJECT_ID) == number
+            assert "已保存" in ctx.turn.answer_message
+        async with repo.database.session() as s:
+            row = await s.scalar(select(UserProfile).where(UserProfile.user_id == uid))
+            assert row.sources_json["role"]["turnNo"] == 1
+            other = await load_profile(s, uid, _PROJECT_ID + 1)
+            assert "我是学生" in other and "先给源码" not in other
+            assert "先给源码" in await load_profile(s, uid, _PROJECT_ID)
+    finally:
+        from app.store.orm import Memory
+        async with repo.database.session() as s, s.begin():
+            await s.execute(delete(UserProfile).where(UserProfile.user_id == uid))
+            await s.execute(delete(Memory).where(Memory.user_id == uid, Memory.project_id == _PROJECT_ID))

@@ -4,6 +4,9 @@
 由 `test_agent_loop.py` 覆盖 —— 六选一删除后不再需要两套接入测试。
 """
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 from app.config import settings
 from app.core.memory import (
     MemoryService,
@@ -44,7 +47,7 @@ def test_pick_subjects_prefers_message_then_focus():
     assert pick_subjects("记住这个", [ORDER_CONTROLLER], ORDER_SERVICE) == ()
 
 
-def test_explicit_draft_requires_trigger_evidence_and_subject():
+def test_explicit_draft_accepts_user_text_without_evidence():
     common = dict(graph_rev=1, conversation_id="c1", turn_no=1)
 
     assert explicit_draft(
@@ -55,12 +58,12 @@ def test_explicit_draft_requires_trigger_evidence_and_subject():
     assert explicit_draft(
         message="记住：订单入口是 OrderController", evidence_uids=[],
         focus_uid=None, **common,
-    ) is None
+    ).subject_uids == ()
 
     assert explicit_draft(
         message="记住：这个很重要", evidence_uids=[ORDER_CONTROLLER],
         focus_uid=None, **common,
-    ) is None
+    ).subject_uids == ()
 
 
 def test_explicit_draft_fields_and_headline_fallback():
@@ -137,6 +140,7 @@ def test_should_recall_precedence_table():
 
 
 class _MarkRepo:
+    _db = None
     async def mark_stale(self, project_id: int, current_rev: int) -> list[int]:
         return [11, 12]
 
@@ -155,5 +159,8 @@ async def test_mark_stale_also_drops_index_points(monkeypatch):
     store = _DropStore()
     service = MemoryService(_MarkRepo(), store, embed=None)  # type: ignore[arg-type]
 
+    service._index_repo = AsyncMock()
+    service._index_repo.claim.side_effect = lambda i: SimpleNamespace(id=i, status="stale")
+    service._index_repo.finish.return_value = False
     assert await service.mark_stale(project_id=7, current_rev=8) == 2
     assert store.deleted == [11, 12]
