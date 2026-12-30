@@ -6,6 +6,8 @@ from datetime import timedelta
 from sqlalchemy import func, select, update
 
 from app.models.memory import MemoryDraft, MemoryStatus
+from app.models.profile import ProfileUpdate
+from app.store.profile_repo import merge_profile
 from app.store.conversation_repo import ConversationRepo
 from app.store.memory_repo import MemoryRepo
 from app.store.orm import Conversation, Memory, Turn
@@ -56,7 +58,8 @@ class DistillationRepo:
             return DistillBatch(*owner, head, tuple(turns)) if turns else None
 
     async def commit_batch(
-        self, batch: DistillBatch, drafts: list[MemoryDraft]
+        self, batch: DistillBatch, drafts: list[MemoryDraft],
+        updates: list[ProfileUpdate] | None = None,
     ) -> IndexChanges | None:
         """None 表示本批过时。合法空结果及短会话跳过也必须走相同的复核。"""
         uid, pid, cid = batch.user_id, batch.project_id, batch.conversation_id
@@ -89,6 +92,11 @@ class DistillationRepo:
                 )
                 if action != "ignored":
                     written[row.id] = row
+
+            if updates:
+                if any(item.source_turn_no not in sources for item in updates):
+                    raise ValueError("画像来源不属于当前批次")
+                await merge_profile(s, uid, pid, cid, updates, {t.turn_no: t.id for t in current})
 
             result = await s.execute(
                 update(Turn).where(

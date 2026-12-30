@@ -29,7 +29,7 @@ from pydantic import ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
 from app.models.base import CamelModel
-from app.models.memory import MemoryHit
+from app.models.memory import MemoryDraft, MemoryHit
 from app.models.response import Citation, GraphPatch, NodeRef, Section, Step, UICmd
 from app.models.retrieval import Retrieval
 from app.models.tool import RelationType, ToolEnvelope
@@ -132,6 +132,7 @@ class TurnArtifacts:
     retrieval: Retrieval | None = None
     #: 本轮召回的记忆。只用于 prompt 注入和日志，**不进快照**：
     #: 下轮要用记忆会重新召回，存下来只会让快照随会话膨胀。
+    memory_draft: MemoryDraft | None = None
     memory_hits: list[MemoryHit] = dc_field(default_factory=list)
     tool_results: list[ToolResult] = dc_field(default_factory=list)
     # 仅供本轮日志和评测使用，不将查询参数、缓存或计数写入快照。

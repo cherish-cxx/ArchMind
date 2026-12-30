@@ -13,12 +13,12 @@
 import logging
 import time
 
-from app.core.explain import ExplainResult
 from app.core.memory import MemoryService, explicit_draft, should_recall
 from app.core.retriever import Retriever
 from app.core.step_sink import add_step
 from app.models.context import AgentContext
 from app.models.memory import MemoryHit
+from app.models.profile import is_temporary
 from app.models.response import (
     NodeRef,
     NodeRefType,
@@ -95,7 +95,8 @@ async def recall_memories(
     """按触发原因召回。失败返回空列表 —— 记忆是附加路径。"""
     started = time.perf_counter()
     try:
-        hits = await memory.recall(ctx.user_id, ctx.project_id, message)
+        rev = getattr(ctx.turn.retrieval, "graph_rev", None)
+        hits = await memory.recall(ctx.user_id, ctx.project_id, message, graph_rev=rev)
     except Exception as e:  # noqa: BLE001
         logger.warning("记忆召回失败，本轮不注入：%s", e)
         return []
@@ -136,40 +137,22 @@ def memory_trigger(ctx: AgentContext, message: str, retrieval: Retrieval) -> str
     )
 
 
-async def remember_explicit(
-    ctx: AgentContext,
-    message: str,
-    explanation: ExplainResult,
-    graph_rev: int,
-    memory: MemoryService,
-) -> str | None:
-    """显式记忆 → 落库 + 索引，返回要追加到回答末尾的确认行。
-
-    **不满足就静默跳过**：没有触发词、没有 evidence、挑不出 subject，
-    都不写。写失败也只记日志 —— 用户问的是代码，不是记忆。
-    """
-    draft = explicit_draft(
+def stage_explicit(
+    ctx: AgentContext, message: str, graph_rev: int, memory: MemoryService | None,
+    headline: str | None = None,
+) -> None:
+    """只暂存草稿，真实来源轮号由会话事务分配。降级时不传 headline。"""
+    if memory is None or not memory.enabled or is_temporary(message):
+        return
+    ctx.turn.memory_draft = explicit_draft(
         message=message,
         evidence_uids=sorted(ctx.turn.evidence),
         focus_uid=ctx.focus.uid if ctx.focus else None,
-        graph_rev=graph_rev,
+        graph_rev=graph_rev or getattr(ctx.turn.retrieval, "graph_rev", None) or 0,
         conversation_id=ctx.conversation_id,
-        turn_no=ctx.budget.turns + 1,
-        headline=explanation.headline,
+        turn_no=None,
+        headline=headline,
     )
-    if draft is None:
-        return None
-    try:
-        result = await memory.remember(ctx.user_id, ctx.project_id, draft)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("记忆写入失败，本轮照常返回：%s", e)
-        return None
-    if result is None:
-        return None
-    _, action = result
-    if action == "ignored":
-        return None
-    return f"（已记住：{draft.text}）"
 
 
 # ==================== 出图命令 ====================

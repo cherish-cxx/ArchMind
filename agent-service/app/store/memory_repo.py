@@ -3,7 +3,7 @@
 import logging
 import re
 
-from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy import case, delete, func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.memory import (
@@ -82,20 +82,20 @@ class MemoryRepo:
             # 用户可以改回之前的偏好，复用原唯一键。下方先核对真实表达顺序。
             if pref and merge_related and row.status == MemoryStatus.SUPERSEDED:
                 action = "revive"
-            if action == "ignore" or not _compatible(row, draft):
+            if action == "ignore" or not _compatible(row, draft, reviving=action == "revive" and pref):
                 return row, "ignored"
 
         replaced = []
         conflicts = []
         if merge_related and pref:
-            slot = _preference_slot(draft.text)
+            slot = preference_slot(draft.text)
             if slot:
                 options = (await s.execute(
                     scoped.where(Memory.status == MemoryStatus.ACTIVE).with_for_update()
                 )).scalars()
                 replaced = [
                     old for old in options
-                    if old is not row and _preference_slot(old.text) == slot
+                    if old is not row and preference_slot(old.text) == slot
                 ]
             prior = [*replaced, *([row] if row is not None else [])]
             if prior and not await _is_latest(s, user_id, project_id, draft, prior):
@@ -125,9 +125,15 @@ class MemoryRepo:
         if conflicts:
             # 同版本、同主体、相反断言需要重新查证。两边都暂停，保留审计。
             for fact in [row, *conflicts]:
+                fact.index_status = "PENDING"
+                fact.index_retry_count = 0
+                fact.next_retry_at = None
+                fact.index_version = (fact.index_version or 0) + 1
                 fact.status = MemoryStatus.STALE.value
         await s.flush()
         for old in replaced:
+            old.index_status = "NOT_REQUIRED"
+            old.index_version = (old.index_version or 0) + 1
             old.status = MemoryStatus.SUPERSEDED.value
             old.superseded_by = row.id
         if replaced:
@@ -145,8 +151,7 @@ class MemoryRepo:
     async def mark_stale(self, project_id: int, current_rev: int) -> list[int]:
         """重新分析后：旧 rev 的事实置 `stale`，行保留。**返回被置 stale 的 id**。
 
-        同 `expire_capacity`：Qdrant 的 payload 还是 `active`，调用方必须删点，
-        否则过滤条件会把已经失效的记忆继续召回。
+        立即阻止数据库回查命中，后台按版本清理向量。
 
         只动 `FACT` —— 未决问题不一定绑图，偏好/纠正更不该跟着 rev 走。
         """
@@ -158,14 +163,16 @@ class MemoryRepo:
                         Memory.type == MemoryType.FACT.value,
                         Memory.status == MemoryStatus.ACTIVE.value,
                         Memory.graph_rev != current_rev,
-                    )
+                    ).with_for_update()
                 )).scalars().all()
                 if not ids:
                     return []
                 await s.execute(
                     update(Memory)
                     .where(Memory.id.in_(ids))
-                    .values(status=MemoryStatus.STALE.value)
+                    .values(index_status=case((Memory.type == "FACT", "PENDING"), else_="NOT_REQUIRED"),
+                            index_retry_count=0, next_retry_at=None, index_version=Memory.index_version + 1,
+                            status=MemoryStatus.STALE.value)
                 )
         logger.info("projectId=%s 标记 %s 条记忆为 stale（rev=%s）", project_id, len(ids), current_rev)
         return [int(i) for i in ids]
@@ -187,8 +194,7 @@ class MemoryRepo:
     ) -> list[int]:
         """某类型超过上限时，淘汰最久未使用的一批。**返回被淘汰的 id**。
 
-        返回 id 而不是条数：Qdrant 的 payload 还写着 `active`，
-        调用方必须拿这些 id 去删点，否则召回过滤会继续把失效记忆放出来。
+        技术事实进入待清理队列，返回 ID 供调用方提前同步。
         """
         async with self._db.session() as s:
             async with s.begin():
@@ -207,7 +213,7 @@ class MemoryRepo:
                         Memory.id.desc(),
                     )
                     .offset(cap)
-                    .limit(1000)
+                    .limit(1000).with_for_update()
                 )).scalars().all()
 
                 if not ids:
@@ -215,7 +221,9 @@ class MemoryRepo:
                 await s.execute(
                     update(Memory)
                     .where(Memory.id.in_(ids))
-                    .values(status=MemoryStatus.EXPIRED.value)
+                    .values(index_status=case((Memory.type == "FACT", "PENDING"), else_="NOT_REQUIRED"),
+                            index_retry_count=0, next_retry_at=None, index_version=Memory.index_version + 1,
+                            status=MemoryStatus.EXPIRED.value)
                 )
         logger.info(
             "projectId=%s 淘汰 %s 条 %s 记忆（上限 %s）",
@@ -226,7 +234,7 @@ class MemoryRepo:
     async def expire_due(self) -> list[int]:
         """到期扫描：`expires_at < now` 的 active 记忆置 expired。返回被淘汰的 id。
 
-        同 `expire_capacity`：调用方必须删点，不能只看 MySQL。
+        同一事务登记清理任务，后台按批次处理。
         """
         async with self._db.session() as s:
             async with s.begin():
@@ -234,15 +242,17 @@ class MemoryRepo:
                     select(Memory.id).where(
                         Memory.status == MemoryStatus.ACTIVE.value,
                         Memory.expires_at.is_not(None),
-                        Memory.expires_at < func.now(3),
-                    )
+                        Memory.expires_at <= func.now(3),
+                    ).limit(1000).with_for_update(skip_locked=True)
                 )).scalars().all()
                 if not ids:
                     return []
                 await s.execute(
                     update(Memory)
                     .where(Memory.id.in_(ids))
-                    .values(status=MemoryStatus.EXPIRED.value)
+                    .values(index_status=case((Memory.type == "FACT", "PENDING"), else_="NOT_REQUIRED"),
+                            index_retry_count=0, next_retry_at=None, index_version=Memory.index_version + 1,
+                            status=MemoryStatus.EXPIRED.value)
                 )
         if ids:
             logger.info("到期记忆 %s 条已置 expired", len(ids))
@@ -252,6 +262,8 @@ class MemoryRepo:
         """项目删除：记忆随项目一起清掉（**硬删，这是唯一会删行的路径**）。"""
         async with self._db.session() as s:
             async with s.begin():
+                from app.store.profile_repo import clear_project_sources
+                await clear_project_sources(s, project_id)
                 n = (await s.execute(
                     delete(Memory).where(Memory.project_id == project_id)
                 )).rowcount
@@ -303,13 +315,13 @@ class MemoryRepo:
             return list((await s.execute(stmt)).scalars().all())
 
 
-def _compatible(row: Memory, draft: MemoryDraft) -> bool:
+def _compatible(row: Memory, draft: MemoryDraft, *, reviving: bool = False) -> bool:
     if set(row.subject_uids or ()) != set(draft.subject_uids):
         return False
     if row.source_turn_no is not None and draft.source_turn_no is None:
         return False
     return not (
-        row.graph_rev == draft.graph_rev
+        not reviving and row.graph_rev == draft.graph_rev
         and row.trust == MemoryTrust.EXPLICIT
         and draft.trust != MemoryTrust.EXPLICIT
     )
@@ -317,6 +329,10 @@ def _compatible(row: Memory, draft: MemoryDraft) -> bool:
 
 def _apply(row: Memory, draft: MemoryDraft) -> None:
     # 不能只换版本或主体，否则会出现“新版蒸馏、旧版用户确认”的混合来源。
+    row.index_version = (row.index_version or 0) + 1
+    row.index_status = "PENDING" if draft.type == MemoryType.FACT else "NOT_REQUIRED"
+    row.index_retry_count = 0
+    row.next_retry_at = None
     row.text = normalize_text(draft.text)
     row.subject_uids = list(draft.subject_uids)
     row.primary_subject_uid = draft.primary_subject_uid
@@ -330,8 +346,11 @@ def _apply(row: Memory, draft: MemoryDraft) -> None:
     row.superseded_by = None
 
 
-def _preference_slot(text: str) -> str | None:
+def preference_slot(text: str) -> str | None:
     """只替换单一、可确定的偏好类别。不同话题和补充说明宁可独立保留。"""
+    from app.models.profile import is_project_role
+    if is_project_role(text):
+        return "project_role"
     text = normalize_text(text).rstrip("。！.!")
     if re.search(r"这次|本次|这轮|仅|如果|同时|另外|以及|并且", text):
         return None

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.models.memory import MAX_TEXT_CHARS, MemoryDraft, MemoryType, normalize_text
+from app.models.profile import ProfileUpdate, explicit_updates, is_project_role
 
 MAX_MEMORIES_PER_SESSION = 3
 _QUESTION_CHARS = 200
@@ -23,6 +24,9 @@ sourceTurnNo 填该轮的真实整数轮号，该轮必须能独立支持结论�
 2. FACT 从 OK 且有正图版本的回答中摘录复杂调查已确认的根因或验证过的解决办法。
 跳过普通调用关系、单次查询即可获得的事实、未决问题、推测、记忆确认行及未验证的修复。
 subjectUids 必须非空，只能逐字复制该轮的证据 UID，不借用其他轮次。
+另可用 profileUpdates 数组摘录用户明确自述。角色 role、阶段 stage、技术背景 technicalBackground、
+学习目标 learningGoal、明确跨项目偏好 globalPreference。不得推断能力。项目角色和项目偏好只进 PREFERENCE。
+每项格式 {{"field":"role","value":"我是后端工程师","sourceTurnNo":3}}，value 逐字保留用户完整自述。
 只输出 JSON 对象，例如：
 {{"memories":[{{"type":"PREFERENCE","text":"以后先给调用链","sourceTurnNo":5,"subjectUids":[]}}]}}"""
 
@@ -94,7 +98,7 @@ def _draft(item: _Candidate, turn: Any, conversation_id: str) -> MemoryDraft | N
     if not text or turn.outcome == "NAVIGATE":
         return None
     if item.type == "PREFERENCE":
-        if (item.subject_uids or not _DURABLE.search(text) or _TEMPORARY.search(text)
+        if (item.subject_uids or not (_DURABLE.search(text) or is_project_role(text)) or _TEMPORARY.search(text)
                 or not _quoted(text, turn.question or "", _QUESTION_CHARS)):
             return None
         rev = 0
@@ -149,3 +153,30 @@ def parse_memories(
     if items and not drafts:
         raise ValueError("所有候选记忆均未通过来源或内容校验")
     return drafts
+
+
+def parse_profile_updates(raw: str, *, turns: list[Any]) -> list[ProfileUpdate]:
+    items = json.loads(raw).get("profileUpdates", [])
+    if not isinstance(items, list):
+        raise ValueError("profileUpdates 必须为数组")
+    by_no = {turn.turn_no: turn for turn in turns}
+    updates = []
+    for entry in items:
+        try:
+            item = ProfileUpdate.model_validate(entry)
+        except ValidationError:
+            continue
+        turn = by_no.get(item.source_turn_no)
+        if turn is None or turn.outcome == "NAVIGATE":
+            continue
+        question = turn.question or ""
+        # 同一轮可以先自述再提问，只校验完整的自述句，禁止从截断句里取值。
+        for sentence in re.finditer(r"[^。！？?\n]+[。！？?]?", question[:_QUESTION_CHARS + 1]):
+            if sentence.end() > _QUESTION_CHARS:
+                break
+            if item in explicit_updates(sentence.group(), turn.turn_no):
+                updates.append(item)
+                break
+    if items and not updates:
+        raise ValueError("画像更新均未通过来源校验")
+    return updates

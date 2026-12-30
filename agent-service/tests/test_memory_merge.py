@@ -132,3 +132,22 @@ async def test_separate_subjects_and_versions_do_not_imply_conflict(session):
     third, _ = await write(session, a, user=2)
     fourth, _ = await write(session, replace(b, graph_rev=5), user=2)
     assert third.status == fourth.status == "active"
+
+async def test_explicit_profile_revival_source(session):
+    row, _ = await write(session, replace(pref("以后先展示调用链", 5), trust=MemoryTrust.EXPLICIT))
+    assert row.index_status == "NOT_REQUIRED"
+    other, _ = await write(session, pref("以后直接讲解源码", 8))
+    revived, action = await write(session, pref("以后先展示调用链", 10))
+    assert action == "revived" and revived.id == row.id
+    assert revived.source_turn_no == 10 and revived.trust == "distilled"
+    assert other.status == "superseded"
+    _, action = await write(session, pref("以后先展示源码", 7))
+    assert action == "ignored" and revived.status == "active"
+
+
+async def test_index_generation(session):
+    row, _ = await write(session, fact("下单失败"))
+    assert row.index_version == 1 and row.index_status == "PENDING"
+    row.index_status = "INDEXED"
+    row, _ = await write(session, replace(fact("下单失败"), graph_rev=5))
+    assert row.index_version == 2 and row.index_status == "PENDING"

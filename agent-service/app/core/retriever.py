@@ -179,6 +179,8 @@ class Retriever:
         )
         return Retrieval(
             candidates=candidates,
+            graph_rev=(class_rev if (class_state or {}).get("status") == "ready"
+                       and type(class_rev) is int and class_rev > 0 else None),
             capabilities=capabilities,
             attempted=attempted,
             reason=class_reason,

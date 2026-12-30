@@ -87,6 +87,8 @@ class Retrieval:
     capabilities: list[CapabilityCandidate] = field(default_factory=list)
     #: 能力检索的"查没查/为什么没查"；仅当配置了能力检索时才有值。
     capability_reason: str | None = None
+    # Version from the ready class index manifest, never from a memory point.
+    graph_rev: int | None = None
 
     @property
     def ok(self) -> bool:

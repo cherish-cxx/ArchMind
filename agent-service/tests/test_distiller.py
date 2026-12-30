@@ -177,7 +177,7 @@ async def test_disabled_locked_and_short_session(case, monkeypatch):
     case.llm.complete.assert_not_awaited()
 
 
-async def test_only_final_active_rows_reach_index(case):
+async def test_project_preferences_skip_index(case):
     async with case.db.session() as s, s.begin():
         await s.execute(update(Turn).where(
             Turn.conversation_id == case.cid, Turn.turn_no == 2,
@@ -192,9 +192,9 @@ async def test_only_final_active_rows_reach_index(case):
     store, embed = AsyncMock(), AsyncMock()
     embed.embed.return_value = [([0.5], {1: 0.1})]
     await MemoryService(MemoryRepo(case.db), store, embed).sync_distilled(rows, removed)
-    store.delete_ids.assert_awaited_once_with(sorted(removed))
-    points = store.upsert.await_args.args[0]
-    assert [p.payload["memoryId"] for p in points] == [rows[0].id]
+    store.delete_ids.assert_not_awaited()
+    store.upsert.assert_not_awaited()
+    embed.embed.assert_not_awaited()
 
 
 async def test_fact_binds_to_earlier_source_in_real_batch(case):
@@ -215,3 +215,31 @@ async def test_fact_binds_to_earlier_source_in_real_batch(case):
     assert not removed and len(rows) == 1
     assert (rows[0].graph_rev, rows[0].subject_uids) == (3, ["Stock"])
     assert await state(case) == ({fact: 1}, {1, 2})
+
+
+async def test_profile_late_batch_only_fills_missing_fields(case):
+    from app.store.profile_repo import load_profile, save_explicit_profile
+
+    if not hasattr(case.db, "engine") or case.db.engine.dialect.name != "sqlite":
+        pytest.skip("共享 MySQL 测试用户不写入全局画像")
+    async with case.db.session() as s, s.begin():
+        await s.execute(update(Turn).where(
+            Turn.conversation_id == case.cid, Turn.turn_no == 1,
+        ).values(question="我是学生，我现在大三"))
+        await s.execute(update(Turn).where(
+            Turn.conversation_id == case.cid, Turn.turn_no == 2,
+        ).values(question="记住我是后端工程师"))
+        assert await save_explicit_profile(s, 1, case.pid, case.cid, 2, "记住我是后端工程师")
+    case.llm.complete.return_value = SimpleNamespace(text=json.dumps({
+        "memories": [],
+        "profileUpdates": [
+            {"field": "role", "value": "我是学生", "sourceTurnNo": 1},
+            {"field": "stage", "value": "我现在大三", "sourceTurnNo": 1},
+            {"field": "learningGoal", "value": "我想学习开发", "sourceTurnNo": 1},
+        ],
+    }))
+    assert await case.distiller.distill_once() == 1
+    assert await state(case) == ({}, {1, 2})
+    async with case.db.session() as s:
+        data = json.loads(await load_profile(s, 1, case.pid + 1))
+        assert data["profile"] == {"role": "我是后端工程师", "stage": "我现在大三"}

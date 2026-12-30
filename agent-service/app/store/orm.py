@@ -1,4 +1,4 @@
-"""四张表的 ORM 映射（R5）。
+"""Agent 数据表 ORM 映射。
 
 - `agent_conversation`：会话索引 + 序列计数器
 - `agent_turn`：回合流水（只追加）
@@ -168,6 +168,10 @@ class Memory(Base):
     superseded_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     source_conversation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_turn_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    index_status: Mapped[str] = mapped_column(String(16), server_default="PENDING")
+    index_version: Mapped[int] = mapped_column(Integer, server_default="1")
+    index_retry_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    next_retry_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=3))
     use_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_used_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=3), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=3), nullable=True)
@@ -183,9 +187,24 @@ class Memory(Base):
             "user_id", "project_id", "scope", "type", "text_hash",
             name="uk_memory_dedup",
         ),
+        Index("idx_memory_due", "index_status", "next_retry_at", "id"),
         Index("idx_memory_owner", "user_id", "project_id", "status", "type"),
         Index(
             "idx_memory_subject", "user_id", "project_id",
             "primary_subject_uid", "status",
         ),
+    )
+
+
+class UserProfile(Base):
+    __tablename__ = "agent_user_profile"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    profile_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    sources_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    created_at: Mapped[datetime] = mapped_column(DATETIME(fsp=3), server_default=func.now(3))
+    updated_at: Mapped[datetime] = mapped_column(
+        DATETIME(fsp=3), server_default=func.now(3), onupdate=func.now(3)
     )

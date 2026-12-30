@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.context import AgentContext, ChatMessage, MessageRole, TurnArtifacts
 from app.store.db import Database
+from app.store.memory_repo import MemoryRepo
 from app.store.orm import ContextSnapshot, Conversation, Turn
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,32 @@ class RollbackError(Exception):
     def __init__(self, target_turn_no: int, *, reason: str) -> None:
         super().__init__(f"rollback to turn {target_turn_no}: {reason}")
         self.reason = reason
+
+
+async def _save_explicit(
+    s: AsyncSession, ctx: AgentContext, user_id: int, project_id: int, turn_no: int,
+) -> bool:
+    """隔离可恢复的记忆错误。取消和外层事务错误由调用方处理。"""
+    from app.store.profile_repo import save_explicit_profile
+
+    draft = dataclasses.replace(
+        ctx.turn.memory_draft, source_conversation_id=ctx.conversation_id,
+        source_turn_no=turn_no,
+    )
+    try:
+        async with s.begin_nested():
+            saved = await save_explicit_profile(
+                s, user_id, project_id, ctx.conversation_id, turn_no, ctx.turn.question,
+            )
+            if saved is None:
+                _, action = await MemoryRepo.upsert_in_session(s, user_id, project_id, draft)
+                saved = action in {"inserted", "revived"}
+        return saved
+    except Exception:
+        if not s.is_active:
+            raise
+        logger.warning("显式保存失败 cid=%s turn=%s", ctx.conversation_id, turn_no, exc_info=True)
+        return False
 
 
 class ConversationRepo:
@@ -365,6 +392,9 @@ class ConversationRepo:
         `insert_turn=False`（rollback_to fork）：使用显式 `source="fork"` 与
         `parent_turn_no=target_turn_no`。
         """
+        original = ctx
+        if insert_turn and ctx.turn.memory_draft is not None:
+            ctx = ctx.model_copy(deep=True)
         if insert_turn and payload is None:
             raise ValueError("insert_turn=True 时必须提供 payload")
         async with self._db.session() as s:
@@ -399,13 +429,26 @@ class ConversationRepo:
                     turn_no = conv.turn_count
 
                 if insert_turn:
-                    s.add(Turn(
+                    row = Turn(
                         conversation_id=ctx.conversation_id,
                         user_id=user_id,
                         project_id=project_id,
                         turn_no=turn_no,
                         **payload,
-                    ))
+                    )
+                    s.add(row)
+                    if ctx.turn.memory_draft is not None:
+                        # 画像跨会话排序依赖 Turn.id，先在外层插入原回答。
+                        await s.flush()
+                        if await _save_explicit(s, ctx, user_id, project_id, turn_no):
+                            answer = f"{ctx.turn.answer_message}\n\n（已保存：{ctx.turn.memory_draft.text}）"
+                            ctx.turn.answer_message = answer
+                            ctx.messages[-1].content = answer
+                            final = build_turn_payload(
+                                ctx, ctx.messages[ctx.turn_start:], self.max_payload_bytes,
+                            )
+                            for column, value in final.items():
+                                setattr(row, column, value)
                     # 持锁后派生 parent：旧会话（迁移后无快照行）→ None/"input"；
                     # 并发 commit 也按已提交的最新快照链接，不会共用陈旧 parent。
                     latest_turn_no = (await s.execute(
@@ -430,6 +473,12 @@ class ConversationRepo:
                     state_json=state, model_version=ctx.version,
                 ))
 
+        # 退出 begin 后才可让 API 和 Redis 看到确认。
+        if original is not ctx:
+            original.user_id = user_id
+            original.budget.turns = turn_no
+            original.turn.answer_message = ctx.turn.answer_message
+            original.messages[-1].content = ctx.messages[-1].content
         return turn_no
 
     async def purge_project(self, project_id: int) -> int:

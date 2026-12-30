@@ -262,3 +262,41 @@ async def test_idle_scan_query_works_on_real_mysql():
             async with s.begin():
                 await s.execute(delete(Conversation).where(Conversation.id == cid))
         await repo.aclose()
+
+
+async def test_mysql_local_qdrant_recovery(repo, monkeypatch):
+    """隔离 MySQL + Qdrant 本地引擎，用固定向量验证重试、过滤和删点。"""
+    from unittest.mock import AsyncMock
+    from qdrant_client import AsyncQdrantClient
+    from app.config import settings
+    from app.core.memory import MemoryService
+    from app.tools.memory_store import MemoryStore
+
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_recall_timeout", 5)
+    client = AsyncQdrantClient(location=":memory:")
+    monkeypatch.setattr("app.tools.memory_store.AsyncQdrantClient", lambda **kw: client)
+    store = MemoryStore(collection="integration")
+    embed = AsyncMock()
+    embed.embed.return_value = [([0.1] * 1024, {1: 0.5})]
+    service = MemoryService(repo, store, embed)
+    try:
+        row, _ = await repo.upsert(_USER_ID, _PROJECT_ID, _draft("实际数据库正文"))
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "upsert", AsyncMock(side_effect=TimeoutError))
+            await service._sync_one(row.id)
+        pending = await repo.get(row.id)
+        assert pending.index_retry_count == 1 and pending.index_status == "PENDING"
+        async with repo._db.session() as s, s.begin():
+            (await s.get(Memory, row.id)).next_retry_at = None
+        await service._sync_one(row.id)
+        assert (await repo.get(row.id)).index_status == "INDEXED"
+        points, _ = await client.scroll("integration")
+        assert len(points) == 1 and "text" not in points[0].payload
+        hits = await service.recall(_USER_ID, _PROJECT_ID, "查询", graph_rev=3)
+        assert [hit.text for hit in hits] == [row.text]
+        assert await service.recall(_USER_ID + 1, _PROJECT_ID, "查询", graph_rev=3) == []
+        await service.mark_stale(_PROJECT_ID, 4)
+        assert (await client.count("integration")).count == 0
+    finally:
+        await store.aclose()

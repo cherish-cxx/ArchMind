@@ -1,16 +1,7 @@
-"""记忆的写入与召回（R5 阶段 1）。
+"""显式草稿、记忆索引与召回。
 
-两条路径各一个入口：
-
-- `MemoryService.remember` —— 用户显式"记住…"时写入；**语言触发**的判定在
-  `explicit_draft`，是纯函数，可以脱离数据库和 LLM 测。
-- `MemoryService.recall` —— 冷启动时按第一问召回。
-
-**记忆永远是附加路径**：embed / Qdrant / MySQL 任何一步失败都退化成"这轮没有记忆"，
-绝不让 `/ask` 多一个新的 500 来源。
-
-写入侧的硬约束（B5）：`subject_uids` 必须是当轮 `evidence_json` 的子集。
-这里只做"从 evidence 里挑"，不做"造一个 uid"—— 挑不到就不写。
+显式草稿随会话轮次提交，后台领取待同步行。remember 保留给评测脚本。
+向量服务只决定候选，MySQL 提供可用正文，任何一层查询失败都跳过召回。
 """
 
 import asyncio
@@ -28,9 +19,10 @@ from app.models.memory import (
     MemoryType,
     normalize_text,
 )
-from app.store.memory_repo import MemoryRepo
+from app.store.index_repo import IndexRepo
+from app.store.memory_repo import MemoryRepo, preference_slot
 from app.store.orm import Memory
-from app.tools.embed_client import EmbedClient, EmbedError
+from app.tools.embed_client import EmbedClient
 from app.tools.memory_store import MemoryStore, point_id
 
 # : 日志logging来自上面的import logging
@@ -185,12 +177,12 @@ def explicit_draft(
     focus_uid: str | None,
     graph_rev: int,
     conversation_id: str,
-    turn_no: int,
+    turn_no: int | None,
     headline: str | None = None,
 ) -> MemoryDraft | None:
     """用户显式记忆 → `MemoryDraft`；不满足条件返回 None。
 
-    三个不写的条件：没有触发词、没有 evidence、挑不出 subject。
+    用户原文无需图证据。只有借用回答摘要时才要求可定位的主体。
     """
     rest = detect_explicit(message)
     if rest is None:
@@ -203,14 +195,15 @@ def explicit_draft(
         text = _truncate(text)
 
     subjects = pick_subjects(message, evidence_uids, focus_uid)
-    if not subjects:
+    if not subjects and len(rest) < 2:
         return None
 
+    pref = preference_slot(text) is not None
     return MemoryDraft(
-        type=MemoryType.FACT,
+        type=MemoryType.PREFERENCE if pref else MemoryType.FACT,
         text=text,
-        subject_uids=subjects,
-        graph_rev=graph_rev,
+        subject_uids=() if pref else subjects,
+        graph_rev=0 if pref else graph_rev,
         trust=MemoryTrust.EXPLICIT,
         source_conversation_id=conversation_id,
         source_turn_no=turn_no,
@@ -232,6 +225,7 @@ class MemoryService:
         self, repo: MemoryRepo, store: MemoryStore, embed: EmbedClient
     ) -> None:
         self._repo = repo
+        self._index_repo = IndexRepo(repo._db)
         self._store = store
         self._embed = embed
 
@@ -253,70 +247,73 @@ class MemoryService:
             return None
         row, action = await self._repo.upsert(user_id, project_id, draft)
         if action != "ignored":
-            await self._index(row)
+            await self._sync_one(row.id)
         return row, action
 
     async def sync_distilled(self, rows: list[Memory], invalidated_ids: set[int]) -> None:
         """仅在整批提交后同步向量，避免把已回滚或已替代的草稿写进索引。"""
-        if invalidated_ids:
-            await self._drop_points(sorted(invalidated_ids))
+        if not self.enabled:
+            return
+        for memory_id in sorted(invalidated_ids):
+            await self._sync_one(memory_id)
         for row in rows:
-            try:
-                await self._index(row)
-            except Exception:
-                logger.warning("记忆 %s 已提交，索引异常", row.id, exc_info=True)
+            await self._sync_one(row.id)
 
-    async def _index(self, row) -> None:
+    async def run_indexer(self) -> None:
+        """持久化状态兼作任务清单。进程中断后租约到期即可重新领取。"""
+        loop = asyncio.get_running_loop()
+        expire_at = 0.0
+        while self.enabled:
+            if loop.time() >= expire_at:
+                expire_at = loop.time() + 60
+                try:
+                    await self._repo.expire_due()
+                except Exception:
+                    logger.warning("扫描到期记忆失败", exc_info=True)
+            if not await self._sync_one():
+                await asyncio.sleep(1)
+
+    async def _sync_one(self, memory_id: int | None = None) -> bool:
         try:
-            # 异步调用嵌入服务Embed，把这条记忆的文本row.txt转成向量，并为这次请求单独指定超时时间
-            vectors = await self._embed.embed(
-                [row.text], timeout=settings.memory_recall_timeout
-            )
-            # 取向量失败，只记一条警告并直接返回不把异常抛给上层
-        except EmbedError as e:
-            logger.warning("记忆 %s 已写入，但取向量失败（未建索引）：%s", row.id, e)
+            job = await self._index_repo.claim(memory_id)
+            if job is None:
+                return False
+            try:
+                await asyncio.wait_for(self._publish(job), timeout=60)
+                success = True
+            except Exception:
+                success = False
+                logger.warning("同步记忆索引失败 id=%s", job.id, exc_info=True)
+            if await self._index_repo.finish(job, success=success):
+                await self._store.delete_ids([job.id])
+            return True
+        except Exception:
+            logger.warning("领取或结算记忆索引失败", exc_info=True)
+            return False
+
+    async def _publish(self, row: Memory) -> None:
+        if row.status != "active":
+            await self._store.delete_ids([row.id])
             return
-        # 返回空列表时同样直接返回（没有向量就没法建立索引）
+        vectors = await self._embed.embed([row.text], timeout=settings.memory_recall_timeout)
         if not vectors:
-            return
-        # 取出结构列表的第一条，解包成dense（稠密向量）和sparse（稀疏向量），再用sorted把稀疏向量的下标按升序排行，得到indices
+            raise ValueError("记忆向量为空")
         dense, sparse = vectors[0]
         indices = sorted(sparse)
-        # 构造一个Qdrant点PointStruct并写入
-        try:
-            await self._store.upsert([PointStruct(
-                # 由MySQL行id经UUID5生成确定的点ID，同一行重复写入始终是同一个点，因此upset幂等
-                id=point_id(row.id),
-                # vector："dense" 直接放稠密向量；
-                # "sparse" 用 SparseVector(indices=indices, values=[sparse[i] for i in indices])，权重按排好序的下标顺序一一对应（Qdrant 要求稀疏向量下标递增）。
-                vector={
-                    "dense": dense,
-                    "sparse": SparseVector(
-                        indices=indices, values=[sparse[i] for i in indices]
-                    ),
-                },
-                # 把记忆行的元数据一并存入，供召回时过滤与回显
-                payload={
-                    "memoryId": row.id,
-                    "userId": row.user_id,
-                    "projectId": row.project_id,
-                    "type": row.type,
-                    "status": row.status,
-                    "primarySubjectUid": row.primary_subject_uid,
-                    "subjectUids": list(row.subject_uids or []),
-                    "graphRev": row.graph_rev,
-                    "text": row.text,
-                },
-            )])
-        except Exception as e:  # noqa: BLE001 —— 索引是附加路径
-            logger.warning("记忆 %s 写入 Qdrant 失败：%s", row.id, e)
+        await self._store.upsert([PointStruct(
+            id=point_id(row.id),
+            vector={
+                "dense": dense,
+                "sparse": SparseVector(indices=indices, values=[sparse[i] for i in indices]),
+            },
+            payload={
+                "memoryId": row.id, "userId": row.user_id,
+                "projectId": row.project_id, "status": row.status,
+            },
+        )])
 
     async def enforce_capacity(self, user_id: int, project_id: int) -> None:
-        """按类型上限淘汰。失败只记日志 —— 容量是卫生，不是正确性。
-
-        **淘汰必须删点**：Qdrant 的 payload 仍是 `status=active`，
-        只改 MySQL 的话召回过滤会把刚淘汰的记忆继续放出来。
-        """
+        """按类型上限淘汰，清理失败由持久化任务重试。"""
         if not settings.memory_enabled:
             return
         try:
@@ -330,14 +327,8 @@ class MemoryService:
         except Exception as e:  # noqa: BLE001
             logger.warning("记忆容量淘汰失败：%s", e)
             return
-        if expired:
-            await self._drop_points(expired)
-
-    async def _drop_points(self, memory_ids: list[int]) -> None:
-        try:
-            await self._store.delete_ids(memory_ids)
-        except Exception as e:  # noqa: BLE001 —— 删点失败最多留下一条查不到的脏点
-            logger.warning("删除失效记忆索引失败 ids=%s：%s", memory_ids[:10], e)
+        for memory_id in expired:
+            await self._sync_one(memory_id)
 
     async def mark_stale(self, project_id: int, current_rev: int) -> int:
         """图谱翻版后把旧 rev 的事实置失效，并删掉索引点。返回处理条数。
@@ -352,59 +343,59 @@ class MemoryService:
         except Exception as e:  # noqa: BLE001
             logger.warning("标记记忆 stale 失败 project=%s：%s", project_id, e)
             return 0
-        if ids:
-            await self._drop_points(ids)
+        for memory_id in ids:
+            await self._sync_one(memory_id)
         return len(ids)
 
-    # ==================== 读 ====================
+    async def profile_context(self, user_id: int, project_id: int) -> str:
+        if not self.enabled:
+            return ""
+        from app.store.profile_repo import load_profile
+
+        async with self._repo._db.session() as s:
+            return await load_profile(s, user_id, project_id)
+
+    async def mark_used(self, ids: list[int]) -> None:
+        if not self.enabled or not ids:
+            return
+        try:
+            await self._repo.mark_used(list(dict.fromkeys(ids)))
+        except Exception:
+            logger.warning("回写记忆使用次数失败", exc_info=True)
 
     async def recall(
-        self, user_id: int, project_id: int, query: str, *, k: int | None = None
+        self, user_id: int, project_id: int, query: str, *,
+        graph_rev: int | None = None, k: int | None = None,
     ) -> list[MemoryHit]:
-        """按一句话召回记忆。任何一步失败都返回空列表，绝不抛到主链路。"""
-        if not settings.memory_enabled or not query.strip():
+        """向量只决定候选顺序，图版本来自本轮，正文和可见性只认数据库。"""
+        if not self.enabled or not query.strip() or not graph_rev or graph_rev < 1:
             return []
         try:
-            vectors = await self._embed.embed(
-                [query], timeout=settings.memory_recall_timeout
-            )
-        except EmbedError as e:
-            logger.warning("记忆召回取向量失败，本轮不注入：%s", e)
-            return []
-        if not vectors:
-            return []
-        dense, sparse = vectors[0]
-
-        try:
+            timeout = settings.memory_recall_timeout
+            vectors = await self._embed.embed([query], timeout=timeout)
+            if not vectors:
+                return []
+            dense, sparse = vectors[0]
             points = await asyncio.wait_for(
-                self._store.query(user_id, project_id, dense, sparse, limit=k),
-                timeout=settings.memory_recall_timeout,
+                self._store.query(user_id, project_id, dense, sparse, limit=k), timeout,
             )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("记忆召回查询失败，本轮不注入：%s", e)
+            scores = {}
+            for point in points:
+                mid = (point.payload or {}).get("memoryId")
+                if type(mid) is int and 0 < mid < 2**63:
+                    scores.setdefault(mid, float(point.score or 0))
+            if not scores:
+                return []
+            rows = await asyncio.wait_for(
+                self._index_repo.active_facts(user_id, project_id, list(scores), graph_rev),
+                timeout,
+            )
+            by_id = {row.id: row for row in rows}
+            return [
+                MemoryHit(id=mid, text=row.text, type=MemoryType(row.type),
+                          subject_uids=tuple(row.subject_uids or ()), score=score)
+                for mid, score in scores.items() if (row := by_id.get(mid)) is not None
+            ]
+        except Exception:
+            logger.warning("召回记忆失败，本轮不注入", exc_info=True)
             return []
-
-        hits = [_to_hit(p) for p in points]
-        ids = [h.id for h in hits if h.id]
-        if ids:
-            try:
-                await self._repo.mark_used(ids)
-            except Exception as e:  # noqa: BLE001 —— 统计失败不影响本轮
-                logger.warning("回写记忆使用次数失败：%s", e)
-        return hits
-
-
-def _to_hit(point) -> MemoryHit:
-    payload = point.payload or {}
-    raw_type = payload.get("type") or MemoryType.FACT.value
-    try:
-        memory_type = MemoryType(raw_type)
-    except ValueError:
-        memory_type = MemoryType.FACT
-    return MemoryHit(
-        id=int(payload.get("memoryId") or 0),
-        text=str(payload.get("text") or ""),
-        type=memory_type,
-        subject_uids=tuple(payload.get("subjectUids") or ()),
-        score=float(point.score or 0.0),
-    )
