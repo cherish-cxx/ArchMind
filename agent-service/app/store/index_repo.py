@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select
 
-from app.models.memory import MemoryStatus, MemoryType
+from app.models.memory import MemoryScope, MemoryStatus, MemoryType
 from app.store.db import Database
 from app.store.orm import Memory
 
@@ -28,6 +28,7 @@ class IndexRepo:
             return list(await s.scalars(select(Memory).where(
                 Memory.id.in_(ids),
                 Memory.user_id == user_id, Memory.project_id == project_id,
+                Memory.scope == MemoryScope.PROJECT,
                 Memory.type == MemoryType.FACT, Memory.status == MemoryStatus.ACTIVE,
                 Memory.graph_rev == graph_rev,
                 or_(Memory.expires_at.is_(None), Memory.expires_at > func.now(3)),
