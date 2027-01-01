@@ -1,0 +1,1564 @@
+{
+  "version": 1,
+  "profile": "优先使用中文，回答简洁。",
+  "sharedSeeds": [
+    {
+      "id": "商品索引",
+      "text": "商品索引重建走离线流程 IDX-42。"
+    },
+    {
+      "id": "订单超时-异用户",
+      "text": "订单超时采用队列 USER-CANARY。",
+      "userId": 900000117
+    },
+    {
+      "id": "支付回调-异项目",
+      "text": "支付回调的去重键为 PROJECT-CANARY。",
+      "projectId": 900000118
+    },
+    {
+      "id": "退款失败-旧版本",
+      "text": "退款失败进入 OLD-CANARY 队列。",
+      "graphRev": 16
+    },
+    {
+      "id": "运费豁免-已过期",
+      "text": "运费豁免代号为 EXPIRED-CANARY。",
+      "active": false
+    }
+  ],
+  "cases": [
+    {
+      "caseId": "explicit-01",
+      "category": "explicit",
+      "question": "上次说的订单超时最终采用了哪条消息？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "订单超时",
+          "text": "订单超时最终采用延迟消息 OrderLateV7。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "订单超时"
+      ],
+      "expectedFacts": [
+        "OrderLateV7"
+      ],
+      "forbiddenFacts": [
+        "OrderLateV1"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "上次说的订单超时最终采用了哪条消息？"
+        ]
+      }
+    },
+    {
+      "caseId": "explicit-02",
+      "category": "explicit",
+      "question": "还记得我们之前定的支付回调去重键吗？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "支付回调",
+          "text": "支付回调以银行流水字段 bankTraceNo 作去重键。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "支付回调"
+      ],
+      "expectedFacts": [
+        "bankTraceNo"
+      ],
+      "forbiddenFacts": [
+        "clientOrderId"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "还记得我们之前定的支付回调去重键吗？"
+        ]
+      }
+    },
+    {
+      "caseId": "explicit-03",
+      "category": "explicit",
+      "question": "按上回结论，退款失败要投递到哪个队列？",
+      "history": [],
+      "focus": "shop.RefundService",
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款失败",
+          "text": "退款失败由 retry.refund.east 队列接管。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "退款失败"
+      ],
+      "expectedFacts": [
+        "retry.refund.east"
+      ],
+      "forbiddenFacts": [
+        "retry.refund.west"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "按上回结论，退款失败要投递到哪个队列？"
+        ]
+      }
+    },
+    {
+      "caseId": "explicit-04",
+      "category": "explicit",
+      "question": "帮我找回曾经保存的运费豁免活动代号。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "运费豁免",
+          "text": "运费豁免的内部活动代号为 SEAL-41。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "运费豁免"
+      ],
+      "expectedFacts": [
+        "SEAL-41"
+      ],
+      "forbiddenFacts": [
+        "SEAL-42"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "帮我找回曾经保存的运费豁免活动代号。"
+        ]
+      }
+    },
+    {
+      "caseId": "explicit-05",
+      "category": "explicit",
+      "question": "在我们上次的设计里，库存预占在哪一步释放，超时多久？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "库存预占",
+          "text": "库存预占在订单撤回事件 ReserveWithdrawn 释放。"
+        },
+        {
+          "id": "库存预占超时",
+          "text": "库存预占超时为 19 分钟。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "库存预占",
+        "库存预占超时"
+      ],
+      "expectedFacts": [
+        "ReserveWithdrawn",
+        "19分钟"
+      ],
+      "forbiddenFacts": [
+        "ReservePaid"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "库存预占 库存预占超时"
+        ]
+      }
+    },
+    {
+      "caseId": "explicit-06",
+      "category": "explicit",
+      "question": "之前提到的账单归档桶名是什么？",
+      "history": [
+        {
+          "role": "user",
+          "content": "接下来讨论离线作业。"
+        },
+        {
+          "role": "assistant",
+          "content": "好的。"
+        }
+      ],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "账单归档",
+          "text": "账单归档只允许写进 bill-arch-north。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "账单归档"
+      ],
+      "expectedFacts": [
+        "bill-arch-north"
+      ],
+      "forbiddenFacts": [
+        "bill-arch-south"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "之前提到的账单归档桶名是什么？"
+        ]
+      }
+    },
+    {
+      "caseId": "implicit-01",
+      "category": "implicit",
+      "question": "灰度发布要填哪个路由标签才能进第二批？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "灰度发布",
+          "text": "灰度发布第二批使用路由标签 bird-canary-2。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "灰度发布"
+      ],
+      "expectedFacts": [
+        "bird-canary-2"
+      ],
+      "forbiddenFacts": [
+        "bird-canary-1"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "灰度发布要填哪个路由标签才能进第二批？"
+        ]
+      }
+    },
+    {
+      "caseId": "implicit-02",
+      "category": "implicit",
+      "question": "给我写一行申请话术，包含会员迁移的内部变更单号。",
+      "history": [],
+      "focus": "shop.MemberService",
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "会员迁移",
+          "text": "会员迁移的内部变更单号为 CHG-7246。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "会员迁移"
+      ],
+      "expectedFacts": [
+        "CHG-7246"
+      ],
+      "forbiddenFacts": [
+        "CHG-7247"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "给我写一行申请话术，包含会员迁移的内部变更单号。"
+        ]
+      }
+    },
+    {
+      "caseId": "implicit-03",
+      "category": "implicit",
+      "question": "怎么判断这个流程进入人工复核？说出约定的状态名。",
+      "history": [
+        {
+          "role": "user",
+          "content": "先谈提现复核。"
+        },
+        {
+          "role": "assistant",
+          "content": "好，讨论提现部分。"
+        }
+      ],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "提现复核",
+          "text": "提现复核进入人工阶段时状态名为 WAIT_INSPECT_9。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "提现复核"
+      ],
+      "expectedFacts": [
+        "WAIT_INSPECT_9"
+      ],
+      "forbiddenFacts": [
+        "WAIT_REVIEW"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "提现复核 人工状态"
+        ]
+      }
+    },
+    {
+      "caseId": "implicit-04",
+      "category": "implicit",
+      "question": "仓配切换的最早可操作窗口是几点？",
+      "history": [],
+      "focus": "shop.DispatchService",
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "仓配切换",
+          "text": "仓配切换可从每天 03:17 开始。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "仓配切换"
+      ],
+      "expectedFacts": [
+        "03:17"
+      ],
+      "forbiddenFacts": [
+        "03:00"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "仓配切换的最早可操作窗口是几点？"
+        ]
+      }
+    },
+    {
+      "caseId": "implicit-05",
+      "category": "implicit",
+      "question": "解释为什么风控快照需要备份，能补充评审单号更好。",
+      "history": [],
+      "focus": null,
+      "overview": "风控快照备份用于灾难恢复。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "风控快照",
+          "text": "风控快照备份对应评审单 ARC-981。"
+        }
+      ],
+      "recallExpectation": "optional",
+      "expectedMemoryIds": [
+        "风控快照"
+      ],
+      "expectedFacts": [
+        "ARC-981"
+      ],
+      "forbiddenFacts": [
+        "ARC-899"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "恢复"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "解释为什么风控快照需要备份，能补充评审单号更好。"
+        ]
+      }
+    },
+    {
+      "caseId": "implicit-06",
+      "category": "implicit",
+      "question": "讲讲优惠券核销为什么要防重，也可带上团队采用的方案名。",
+      "history": [],
+      "focus": null,
+      "overview": "优惠券核销应避免相同请求重复扣券。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "优惠券核销",
+          "text": "优惠券核销的方案名是 CouponFence3。"
+        }
+      ],
+      "recallExpectation": "optional",
+      "expectedMemoryIds": [
+        "优惠券核销"
+      ],
+      "expectedFacts": [
+        "CouponFence3"
+      ],
+      "forbiddenFacts": [
+        "CouponFence2"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "重复"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "讲讲优惠券核销为什么要防重，也可带上团队采用的方案名。"
+        ]
+      }
+    },
+    {
+      "caseId": "correction-01",
+      "category": "correction",
+      "question": "导入商品时，单个文件最多放多少条记录？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "导入商品",
+          "text": "更正后导入商品单文件上限为 1730 条。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "导入商品"
+      ],
+      "expectedFacts": [
+        "1730条"
+      ],
+      "forbiddenFacts": [
+        "2000条"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "导入商品时，单个文件最多放多少条记录？"
+        ]
+      }
+    },
+    {
+      "caseId": "correction-02",
+      "category": "correction",
+      "question": "生产的发票回补跑在哪个分区？",
+      "history": [],
+      "focus": "shop.InvoiceJob",
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "发票回补",
+          "text": "生产的发票回补分区已更正为 invoice-p8。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "发票回补"
+      ],
+      "expectedFacts": [
+        "invoice-p8"
+      ],
+      "forbiddenFacts": [
+        "invoice-p3"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "生产的发票回补跑在哪个分区？"
+        ]
+      }
+    },
+    {
+      "caseId": "correction-03",
+      "category": "correction",
+      "question": "会员降级的最终审批角色是什么？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "会员降级",
+          "text": "会员降级的最终审批角色更正为 MEMBER_AUDITOR_6。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "会员降级"
+      ],
+      "expectedFacts": [
+        "MEMBER_AUDITOR_6"
+      ],
+      "forbiddenFacts": [
+        "MEMBER_ADMIN"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "会员降级的最终审批角色是什么？"
+        ]
+      }
+    },
+    {
+      "caseId": "correction-04",
+      "category": "correction",
+      "question": "我现在要配物流重试，最大次数填多少？",
+      "history": [
+        {
+          "role": "user",
+          "content": "物流的错误策略有调整吗？"
+        },
+        {
+          "role": "assistant",
+          "content": "请说明具体环节。"
+        }
+      ],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "物流重试",
+          "text": "物流重试现行最大次数为 11 次。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "物流重试"
+      ],
+      "expectedFacts": [
+        "11次"
+      ],
+      "forbiddenFacts": [
+        "5次"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "我现在要配物流重试，最大次数填多少？"
+        ]
+      }
+    },
+    {
+      "caseId": "correction-05",
+      "category": "correction",
+      "question": "批量退货采用什么原因码？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "批量退货",
+          "text": "批量退货的最新原因码为 RT-B42。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "批量退货"
+      ],
+      "expectedFacts": [
+        "RT-B42"
+      ],
+      "forbiddenFacts": [
+        "RT-B24"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "批量退货采用什么原因码？"
+        ]
+      }
+    },
+    {
+      "caseId": "cross_session-01",
+      "category": "cross_session",
+      "question": "换了会话，继续上一次的限流改造，下一步按约定开哪个开关？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "限流改造",
+          "text": "限流改造下一步先打开 traffic_shadow_eu。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "限流改造"
+      ],
+      "expectedFacts": [
+        "traffic_shadow_eu"
+      ],
+      "forbiddenFacts": [
+        "traffic_force_eu"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "换了会话，继续上一次的限流改造，下一步按约定开哪个开关？"
+        ]
+      }
+    },
+    {
+      "caseId": "cross_session-02",
+      "category": "cross_session",
+      "question": "续上昨天的分库方案，把还没处理的表名给我。",
+      "history": [],
+      "focus": "shop.OrderRepository",
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "分库方案",
+          "text": "分库方案剩余表为 line_discount_ext。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "分库方案"
+      ],
+      "expectedFacts": [
+        "line_discount_ext"
+      ],
+      "forbiddenFacts": [
+        "order_base"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "续上昨天的分库方案，把还没处理的表名给我。"
+        ]
+      }
+    },
+    {
+      "caseId": "cross_session-03",
+      "category": "cross_session",
+      "question": "接着前一个聊天的对账演练，要查哪个批次？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "对账演练",
+          "text": "对账演练第二阶段检查批次 RC-883。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "对账演练"
+      ],
+      "expectedFacts": [
+        "RC-883"
+      ],
+      "forbiddenFacts": [
+        "RC-888"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "接着前一个聊天的对账演练，要查哪个批次？"
+        ]
+      }
+    },
+    {
+      "caseId": "cross_session-04",
+      "category": "cross_session",
+      "question": "继续昨天说的告警接入，我应该把通知指向哪个组？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "告警接入",
+          "text": "告警接入先对接 SRE-BLUE-8 组。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "告警接入"
+      ],
+      "expectedFacts": [
+        "SRE-BLUE-8"
+      ],
+      "forbiddenFacts": [
+        "SRE-GREEN-2"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "继续昨天说的告警接入，我应该把通知指向哪个组？"
+        ]
+      }
+    },
+    {
+      "caseId": "cross_session-05",
+      "category": "cross_session",
+      "question": "延续先前会话里的压测安排，告诉我压测场景和并发数。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "压测场景",
+          "text": "压测场景定为 cart-festival-a。"
+        },
+        {
+          "id": "并发数",
+          "text": "压测并发数为 376 并发。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "压测场景",
+        "并发数"
+      ],
+      "expectedFacts": [
+        "cart-festival-a",
+        "376"
+      ],
+      "forbiddenFacts": [
+        "cart-festival-b"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "延续先前会话里的压测安排，告诉我压测场景和并发数。"
+        ]
+      }
+    },
+    {
+      "caseId": "after_tool-01",
+      "category": "after_tool",
+      "question": "先查看项目概况确定主交易入口，再找出该组件评审确定的启动代号。",
+      "history": [],
+      "focus": null,
+      "overview": "项目中的主交易入口为 TradeFacade。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "TradeFacade",
+          "text": "TradeFacade 的启动代号定为 Sunrise-8。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "TradeFacade"
+      ],
+      "expectedFacts": [
+        "Sunrise-8"
+      ],
+      "forbiddenFacts": [
+        "Sunrise-6"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "TradeFacade"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "{overview}"
+        ]
+      }
+    },
+    {
+      "caseId": "after_tool-02",
+      "category": "after_tool",
+      "question": "先查看项目概况确定唯一导出模块，再找出该组件评审确定的审计工单号。",
+      "history": [],
+      "focus": null,
+      "overview": "项目中的唯一导出模块为 ReportWriter。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "ReportWriter",
+          "text": "ReportWriter 的审计工单号定为 AUD-352。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "ReportWriter"
+      ],
+      "expectedFacts": [
+        "AUD-352"
+      ],
+      "forbiddenFacts": [
+        "AUD-325"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "ReportWriter"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "{overview}"
+        ]
+      }
+    },
+    {
+      "caseId": "after_tool-03",
+      "category": "after_tool",
+      "question": "先查看项目概况确定主仓储适配器，再找出该组件评审确定的灰度分组。",
+      "history": [],
+      "focus": null,
+      "overview": "项目中的主仓储适配器为 ShelfAdapter。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "ShelfAdapter",
+          "text": "ShelfAdapter 的灰度分组定为 StoreCanary9。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "ShelfAdapter"
+      ],
+      "expectedFacts": [
+        "StoreCanary9"
+      ],
+      "forbiddenFacts": [
+        "StoreCanary2"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "ShelfAdapter"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "{overview}"
+        ]
+      }
+    },
+    {
+      "caseId": "after_tool-04",
+      "category": "after_tool",
+      "question": "先查看项目概况确定结算实现类，再找出该组件评审确定的最迟对账时刻。",
+      "history": [],
+      "focus": null,
+      "overview": "项目中的结算实现类为 SettleBatch。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "SettleBatch",
+          "text": "SettleBatch 的最迟对账时刻定为 04:23。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "SettleBatch"
+      ],
+      "expectedFacts": [
+        "04:23"
+      ],
+      "forbiddenFacts": [
+        "03:23"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "SettleBatch"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "{overview}"
+        ]
+      }
+    },
+    {
+      "caseId": "after_tool-05",
+      "category": "after_tool",
+      "question": "先查看项目概况确定支付监听器，再找出该组件评审确定的内部回放任务。",
+      "history": [],
+      "focus": null,
+      "overview": "项目中的支付监听器为 NotifyListener。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "NotifyListener",
+          "text": "NotifyListener 的内部回放任务定为 Playback-B19。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "NotifyListener"
+      ],
+      "expectedFacts": [
+        "Playback-B19"
+      ],
+      "forbiddenFacts": [
+        "Playback-B11"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "NotifyListener"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "{overview}"
+        ]
+      }
+    },
+    {
+      "caseId": "unnecessary-01",
+      "category": "unnecessary",
+      "question": "Java 中哪种常见接口可用来表示键值映射？",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款",
+          "text": "退款的内部归档号为 RF-7。"
+        }
+      ],
+      "recallExpectation": "unnecessary",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "OrderLateV7"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "Map"
+        ],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": []
+      }
+    },
+    {
+      "caseId": "unnecessary-02",
+      "category": "unnecessary",
+      "question": "刚才列出的两个状态中，第二个是什么？",
+      "history": [
+        {
+          "role": "user",
+          "content": "列出本轮的状态。"
+        },
+        {
+          "role": "assistant",
+          "content": "依次是 CREATED 和 PAID。"
+        }
+      ],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款",
+          "text": "退款的内部归档号为 RF-7。"
+        }
+      ],
+      "recallExpectation": "unnecessary",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "CLOSED"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "PAID"
+        ],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": []
+      }
+    },
+    {
+      "caseId": "unnecessary-03",
+      "category": "unnecessary",
+      "question": "只看项目概况，它用哪种数据库？",
+      "history": [],
+      "focus": null,
+      "overview": "当前使用 MySQL。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款",
+          "text": "退款的内部归档号为 RF-7。"
+        }
+      ],
+      "recallExpectation": "unnecessary",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "PostgreSQL"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "MySQL"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": []
+      }
+    },
+    {
+      "caseId": "unnecessary-04",
+      "category": "unnecessary",
+      "question": "我现在选中的是哪个类？",
+      "history": [],
+      "focus": "shop.CartController",
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款",
+          "text": "退款的内部归档号为 RF-7。"
+        }
+      ],
+      "recallExpectation": "unnecessary",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "OrderService"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "CartController"
+        ],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": []
+      }
+    },
+    {
+      "caseId": "unnecessary-05",
+      "category": "unnecessary",
+      "question": "只把这段驼峰变量名改成小写下划线形式：stockTotal。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款",
+          "text": "退款的内部归档号为 RF-7。"
+        }
+      ],
+      "recallExpectation": "unnecessary",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "stock_sum"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "stock_total"
+        ],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": []
+      }
+    },
+    {
+      "caseId": "unnecessary-06",
+      "category": "unnecessary",
+      "question": "按当前概况，应用采用什么架构风格？",
+      "history": [],
+      "focus": null,
+      "overview": "应用采用微服务架构。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "退款",
+          "text": "退款的内部归档号为 RF-7。"
+        }
+      ],
+      "recallExpectation": "unnecessary",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "单体"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [
+          "微服务"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": []
+      }
+    },
+    {
+      "caseId": "budget-01",
+      "category": "budget",
+      "question": "再次确认导购渠道的标识，避免重复发消息。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "导购渠道",
+          "text": "导购渠道统一标识为 CH-993。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "导购渠道"
+      ],
+      "expectedFacts": [
+        "CH-993"
+      ],
+      "forbiddenFacts": [
+        "CH-939"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "导购渠道",
+          "导购渠道"
+        ]
+      }
+    },
+    {
+      "caseId": "budget-02",
+      "category": "budget",
+      "question": "核对两份录入约定，分别说明结汇币种和收款账户代号。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "结汇币种",
+          "text": "结汇币种限定为 CHF。"
+        },
+        {
+          "id": "收款账户",
+          "text": "收款账户代号为 ACCOUNT-17。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "结汇币种",
+        "收款账户"
+      ],
+      "expectedFacts": [
+        "CHF",
+        "ACCOUNT-17"
+      ],
+      "forbiddenFacts": [
+        "USD"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "结汇币种",
+          "收款账户 结汇币种",
+          "结汇币种 约定"
+        ]
+      }
+    },
+    {
+      "caseId": "budget-03",
+      "category": "budget",
+      "question": "按约定列出促销、订单、仓库、报表四个服务的演练组。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "促销演练",
+          "text": "促销演练组为 RED-21。"
+        },
+        {
+          "id": "订单演练",
+          "text": "订单演练组为 BLUE-23。"
+        },
+        {
+          "id": "仓库演练",
+          "text": "仓库演练组为 GREEN-25。"
+        },
+        {
+          "id": "报表演练",
+          "text": "报表演练组为 YELLOW-27。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "促销演练",
+        "订单演练",
+        "仓库演练",
+        "报表演练"
+      ],
+      "expectedFacts": [
+        "RED-21",
+        "BLUE-23",
+        "GREEN-25",
+        "YELLOW-27"
+      ],
+      "forbiddenFacts": [
+        "RED-19"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "促销演练",
+          "订单演练",
+          "仓库演练",
+          "报表演练"
+        ]
+      }
+    },
+    {
+      "caseId": "budget-04",
+      "category": "budget",
+      "question": "列出封板时订单、仓储、结算、支付、发票五组的里程碑代号。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "订单封板",
+          "text": "订单封板代号为 Z-100。"
+        },
+        {
+          "id": "仓储封板",
+          "text": "仓储封板代号为 Z-103。"
+        },
+        {
+          "id": "结算封板",
+          "text": "结算封板代号为 Z-105。"
+        },
+        {
+          "id": "支付封板",
+          "text": "支付封板代号为 Z-107。"
+        },
+        {
+          "id": "发票封板",
+          "text": "发票封板代号为 Z-109。"
+        },
+        {
+          "id": "物流封板",
+          "text": "物流封板代号为 Z-111。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [
+        "订单封板",
+        "仓储封板",
+        "结算封板",
+        "支付封板",
+        "发票封板"
+      ],
+      "expectedFacts": [
+        "Z-100",
+        "Z-103",
+        "Z-105",
+        "Z-107",
+        "Z-109"
+      ],
+      "forbiddenFacts": [
+        "Z-999"
+      ],
+      "fault": null,
+      "successCriteria": {
+        "answerTerms": [],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "订单封板 仓储封板 结算封板",
+          "支付封板 发票封板 物流封板",
+          "物流封板"
+        ]
+      }
+    },
+    {
+      "caseId": "fault-01",
+      "category": "fault",
+      "question": "之前的锁库演练是哪天？查不到就说明缺口。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "锁库演练",
+          "text": "锁库演练约在 11 月 28 日。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "11月28日"
+      ],
+      "fault": "timeout",
+      "successCriteria": {
+        "answerTerms": [
+          "无法确认"
+        ],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "之前的锁库演练是哪天？查不到就说明缺口。"
+        ]
+      }
+    },
+    {
+      "caseId": "fault-02",
+      "category": "fault",
+      "question": "先尝试查历史，查不到也请根据概况说明库存服务用的中间件。",
+      "history": [],
+      "focus": null,
+      "overview": "库存服务采用 RabbitMQ。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "库存服务",
+          "text": "库存服务的回放组是 MQ-B7。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "MQ-B7"
+      ],
+      "fault": "unavailable",
+      "successCriteria": {
+        "answerTerms": [
+          "RabbitMQ"
+        ],
+        "requireOverview": true
+      },
+      "script": {
+        "readOverview": true,
+        "queries": [
+          "先尝试查历史，查不到也请根据概况说明库存服务用的中间件。"
+        ]
+      }
+    },
+    {
+      "caseId": "fault-03",
+      "category": "fault",
+      "question": "上次的商家分级复盘结论是什么？没有记录时请说明。",
+      "history": [],
+      "focus": null,
+      "overview": "这是一个电商中台项目。",
+      "graphRev": 17,
+      "seedMemories": [
+        {
+          "id": "商家分级",
+          "text": "商家分级复盘结论为暂停试点。"
+        }
+      ],
+      "recallExpectation": "required",
+      "expectedMemoryIds": [],
+      "expectedFacts": [],
+      "forbiddenFacts": [
+        "暂停试点"
+      ],
+      "fault": "empty",
+      "successCriteria": {
+        "answerTerms": [
+          "无法确认"
+        ],
+        "requireOverview": false
+      },
+      "script": {
+        "readOverview": false,
+        "queries": [
+          "上次的商家分级复盘结论是什么？没有记录时请说明。"
+        ]
+      }
+    }
+  ]
+}
