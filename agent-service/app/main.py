@@ -161,6 +161,7 @@ async def health() -> dict:
         "embedUrl": settings.embed_url,
         "qdrantUrl": settings.qdrant_url,
         "memoryEnabled": settings.memory_enabled,
+        "memoryRecallMode": settings.memory_recall_mode if settings.memory_enabled else "disabled",
     }
 
 
