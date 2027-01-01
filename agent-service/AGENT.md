@@ -3,7 +3,7 @@
 ## 定位与阶段
 
 - **一句话定位**：Java→Python 中间的 Agent 服务。Python 独占 LLM / Embed / 向量检索 / 记忆，只通过 `internal_token` 调 Java 的 `/internal/tools/*` 查图，不直接对前端开放。
-- **当前阶段（2026-12-16）**　R9 已交付，现优先完善 Agent 地基。轮末持久化与任意轮回滚已完成。下一项是异常处理与重复调用，目前仅做设计评审。
+- **当前阶段（2027-01-01）**　R9 已交付，现优先完善 Agent 地基。第五阶段自主记忆召回已实现，真实模型三组对照与线上图版本验证待完成。
 - **地基改造的核心文件**为 [Agent 地基改造指南](2026-12-14-foundation-architecture-directions.md)。先读[第三节](2026-12-14-foundation-architecture-directions.md#phase-3)，后续在指南中维护方案、状态和验收结果。
 - **R10 上下文工程后置**。地基完善后再推进[上下文工程开发路线](../记录每日工作/复杂到可探索/上下文工程开发路线.md)，每个里程碑动手前仍须单独确认设计。
 
@@ -49,7 +49,7 @@
 
 1. **只给模型看证据的事实**：`citedUids` 白名单 = 本轮 `evidence` ∪ 源码读到的类（`agent_loop._source_uids`）。citation 越界被剔除并记 error——这是幻觉拦截的主要机制，prompt 只是辅助。
 2. **工具失败不终止轮**：`ToolError`(参数/锚点错)→ 回喂成 tool 消息让模型自己改；`ToolTransportError`(Java 挂了)→ 一条 tool 消息；只有 `InternalAuthError` / `LLMNotConfiguredError` 必须炸（配置错不能静默降级）。
-3. **记忆是附加路径**：embed / Qdrant / MySQL 任何一步失败都退化成"本轮无记忆"，绝不让 `/ask` 多一个 500 来源。触发规则 `should_recall`，**有锚点一律不查**。
+3. **记忆是附加路径**。总开关开启后每轮加载一次画像。项目事实默认由模型通过 `recall_memory` 按需查询，有锚点也允许召回。只有 `rule_based` 对照模式使用 `should_recall`。依赖失败与正常空结果分开处理，记忆不扩大代码证据范围。详见[第五节](2026-12-14-foundation-architecture-directions.md#memory-read)。
 4. **检索是有锚点就不做**、失败回空候选，绝不拖主链路（8s 超时）。
 5. **`navigate` 是唯一会改用户画布的工具**，且不扣工具预算、不进去重缓存。出图 UICommand 一律从信封**确定性推导**，不由模型生成（先造幻觉再拦截 vs 根本不产生幻觉）。
 6. **强制收尾只递 `answer` 一个工具 + `tool_choice=required`**：DeepSeek 无视对象形式 tool_choice，会当成 auto，必须物理上没别的工具可选（2026-11 实测坑）。
