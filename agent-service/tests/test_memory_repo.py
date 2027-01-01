@@ -300,3 +300,59 @@ async def test_mysql_local_qdrant_recovery(repo, monkeypatch):
         assert (await client.count("integration")).count == 0
     finally:
         await store.aclose()
+
+
+async def test_mysql_agent_recall_filters_residual_points_and_counts_once(repo, monkeypatch):
+    """真实 MySQL + 本地 Qdrant。故意保留脏向量，走 Agent 两次工具调用验证回查与曝光。"""
+    from unittest.mock import AsyncMock
+    from qdrant_client import AsyncQdrantClient
+    from app.config import settings
+    from app.core.agent_loop import run_agent_turn
+    from app.core.memory import MemoryService
+    from app.tools.memory_store import MemoryStore
+    from fakes import FakeJava, FakeLLM, ok_overview
+    from test_agent_loop import ANSWER_ARGS, reply, tool_call
+
+    monkeypatch.setattr(settings, "memory_enabled", True)
+    monkeypatch.setattr(settings, "memory_top_k", 8)
+    client = AsyncQdrantClient(location=":memory:")
+    monkeypatch.setattr("app.tools.memory_store.AsyncQdrantClient", lambda **kw: client)
+    store = MemoryStore(collection="phase5")
+    embed = AsyncMock()
+    embed.embed.return_value = [([0.1] * 1024, {1: 0.5})]
+    service = MemoryService(repo, store, embed)
+    try:
+        rows = []
+        for draft in [_draft("仅本轮可见"), _draft("旧版残留", graph_rev=2),
+                      _draft("已过期", expires_at=datetime(2000, 1, 1)), _draft("已撤销"),
+                      _draft("已删除"), _draft("不同用户"), _draft("不同项目")]:
+            row, _ = await service.remember(_USER_ID, _PROJECT_ID, draft)
+            rows.append(row)
+        assert (await client.count("phase5")).count == len(rows)
+        # 只改 SQL 真相。索引仍把所有点标成当前租户的 active，跨项目行在 finally 单独清理。
+        async with repo._db.session() as session, session.begin():
+            (await session.get(Memory, rows[3].id)).status = MemoryStatus.STALE
+            await session.delete(await session.get(Memory, rows[4].id))
+            (await session.get(Memory, rows[5].id)).user_id = _USER_ID + 1
+            (await session.get(Memory, rows[6].id)).project_id = _PROJECT_ID + 1
+
+        context = AgentContext(conversation_id="phase5", project_id=_PROJECT_ID, user_id=_USER_ID)
+        llm = FakeLLM([
+            reply(tool_call("m1", "recall_memory", {"query": "订单历史"})),
+            reply(tool_call("m2", "recall_memory", {"query": "订单历史"})),
+            reply(tool_call("a", "answer", ANSWER_ARGS)),
+        ])
+        java = FakeJava(ok_overview().model_copy(update={"graph_rev": 3}))
+        await run_agent_turn(context, "查订单", java, llm, memory=service, recall_mode="agent_only")
+        assert [e["status"] for e in context.turn.recall_events] == ["ok", "duplicate"]
+        assert context.turn.recall_events[0]["memoryIds"] == [rows[0].id]
+        assert (await repo.get(rows[0].id)).use_count == 1
+        assert java.call_count == 1 and context.budget.tool_calls_this_turn == 1
+        assert rows[0].text in str(llm.calls[-1]["messages"])
+        assert all(row.text not in str(llm.calls[-1]["messages"]) for row in rows[1:])
+        assert all(row.text not in context.render_messages() for row in rows)
+    finally:
+        if len(rows) == 7:
+            async with repo._db.session() as session, session.begin():
+                await session.execute(delete(Memory).where(Memory.id == rows[6].id))
+        await store.aclose()

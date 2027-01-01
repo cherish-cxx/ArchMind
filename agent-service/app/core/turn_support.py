@@ -31,6 +31,7 @@ from app.models.response import (
 )
 from app.models.retrieval import Retrieval
 from app.models.tool import ToolEnvelope
+from app.tools.java_client import InternalAuthError
 
 logger = logging.getLogger(__name__)
 
@@ -91,14 +92,17 @@ async def recall_memories(
     steps: list[Step],
     reason: str,
     on_step: StepHook | None = None,
+    *,
+    graph_rev: int,
 ) -> list[MemoryHit]:
     """按触发原因召回。失败返回空列表 —— 记忆是附加路径。"""
     started = time.perf_counter()
     try:
-        rev = getattr(ctx.turn.retrieval, "graph_rev", None)
-        hits = await memory.recall(ctx.user_id, ctx.project_id, message, graph_rev=rev)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("记忆召回失败，本轮不注入：%s", e)
+        hits = await memory.recall(ctx.user_id, ctx.project_id, message, graph_rev=graph_rev)
+    except InternalAuthError:
+        raise
+    except Exception:
+        logger.warning("记忆召回失败，本轮不注入")
         return []
     add_step(steps, on_step, StepType.TOOL,
              f"recall-memory({len(hits)}:{reason})", _ms(started))

@@ -4,7 +4,7 @@
 """
 
 import json
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -50,7 +50,8 @@ def stream_client(llm, java=None, store=None):
     app.dependency_overrides[get_retriever] = lambda: None
     app.dependency_overrides[get_memory_service] = lambda: SimpleNamespace(enabled=False)
     try:
-        with TestClient(app) as c:
+        # 这里已覆盖全部请求依赖。避免进入应用 lifespan 启动真实蒸馏、索引后台任务。
+        with closing(TestClient(app)) as c:
             yield c, store
     finally:
         app.dependency_overrides.clear()

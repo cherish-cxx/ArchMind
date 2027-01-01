@@ -15,6 +15,7 @@
 留下的最后一条命令。下一轮「它」的基准 = 本轮结束时的 `ctx.focus`。
 """
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 import logging
@@ -22,7 +23,7 @@ import re
 import time
 from typing import Any
 
-from app.config import settings
+from app.config import RecallMode, settings
 from app.core.explain import (
     ExplainParseError,
     ExplainResult,
@@ -46,6 +47,8 @@ from app.core.turn_support import (
     ui_commands_for,
 )
 from app.core.memory import MemoryService, PROMPT_MEMORY_LIMIT
+from app.core.recall import RecallState
+from app.core.recall_session import RecallRequest, RecallSession, mark_exposed
 from app.core.prompt import (
     agent_system,
     render_profile,
@@ -84,6 +87,7 @@ from app.tools.java_client import (
     ToolContractError,
 )
 from app.tools.registry import TOOLS, ToolContext, owner_of
+from app.tools.recall_memory import MAX_TOOL_MESSAGE_CHARS, RECALL, RECALL_DEF
 
 logger = logging.getLogger(__name__)
 
@@ -93,11 +97,6 @@ CLARIFY = "clarify"
 #: 本地工具：不碰 Java，只改会话状态 —— 所以**不扣工具预算、也不走去重缓存**
 #: （`back` 调两次就该退两级，缓存它等于没退）。
 NAVIGATE = "navigate"
-
-#: 单条 tool 消息的字符上限。多步循环里 `messages` 只增不减，
-#: 而 `message_window_max_chars` 只管落库后的窗口 —— 不在这里截，
-#: 一次 `method-body` 就能把第三步顶爆。
-MAX_TOOL_MESSAGE_CHARS = 8000
 
 #: 交给模型的工具清单。字段说明来自 `ToolSpec`，不在这里重写一遍。
 _ANSWER_DEF: dict[str, Any] = {
@@ -199,7 +198,7 @@ _NAVIGATE_DEF: dict[str, Any] = {
 }
 
 
-def tool_definitions() -> list[dict[str, Any]]:
+def tool_definitions(*, recall_enabled: bool = False) -> list[dict[str, Any]]:
     """注册表中的数据工具与本地导航、澄清、作答工具，按稳定顺序提供给模型。"""
     definitions = [
         {
@@ -212,6 +211,8 @@ def tool_definitions() -> list[dict[str, Any]]:
         }
         for spec in TOOLS.values()
     ]
+    if recall_enabled:
+        definitions.append(RECALL_DEF)
     definitions.extend([_NAVIGATE_DEF, _CLARIFY_DEF, _ANSWER_DEF])
     return definitions
 
@@ -225,6 +226,10 @@ class _Findings:
 
     known: set[str]
     messages: list[dict[str, Any]]
+    revision: RecallState
+    recall: RecallSession | None
+    recall_indices: list[int] = field(default_factory=list)
+    system_without_hits: str | None = None
     material_indices: list[int] = field(default_factory=list)
     evidence: set[str] = field(default_factory=set)
     envelopes: list[ToolEnvelope] = field(default_factory=list)
@@ -232,7 +237,17 @@ class _Findings:
     pending_types: set[str] = field(default_factory=set)
     roster: set[str] | None = None
 
-    def start_plan(self) -> None:
+    async def start_plan(self) -> None:
+        if self.revision.conflict:
+            # Java 后续返回了另一版本，下一次规划与强制收尾都不能继续沿用旧事实。
+            expired = json.dumps({"status": "unavailable", "reason": "revision_conflict", "memories": []})
+            for index in self.recall_indices:
+                self.messages[index] = {**self.messages[index], "content": expired}
+            self.recall_indices.clear()
+            if self.system_without_hits is not None:
+                self.messages[0] = {"role": "system", "content": self.system_without_hits}
+        if self.recall:
+            await self.recall.expose()
         # 同一批里先查源码再 answer 时，该回答还没有读过刚取回的内容。
         self.visible_types.update(self.pending_types)
         self.pending_types.clear()
@@ -277,6 +292,7 @@ async def run_agent_turn(
     retry_enabled: bool | None = None,
     stall_guard_enabled: bool | None = None,
     tool_deadline: float | None = None,
+    recall_mode: RecallMode | None = None,
 ) -> AgentResponse:
     """跑一轮多步调查。
 
@@ -289,7 +305,7 @@ async def run_agent_turn(
     `on_step` 是**观察者**，不是控制点：它只能看到步骤，不能改变循环走向。
     回调抛异常会被吞掉并记日志 —— 推流断了不该让整轮回答失败。
 
-    记忆触发规则在 `memory.should_recall`，显式草稿在会话事务内写入。会话结算蒸馏不在这里：那是后台任务扫 MySQL。
+    recall_mode 供隔离评测覆盖。画像和写入只看总开关，规则预召回仅限 rule_based。
     """
     ctx.begin_turn(message)
     started = time.perf_counter()
@@ -309,15 +325,25 @@ async def run_agent_turn(
             render_capabilities(retrieval.capabilities),
             uids=[c.entry_uid for c in retrieval.capabilities],
         )
-    #记忆召回
+    mode = recall_mode if recall_mode is not None else settings.memory_recall_mode
+    if memory is None or not memory.enabled:
+        mode = "disabled"
+    revision = RecallState()
     memory_hits: list[MemoryHit] = []
-    if memory is not None and memory.enabled:
+    if mode == "rule_based" and memory is not None:
         trigger = memory_trigger(ctx, message, retrieval)
         if trigger is not None:
-            memory_hits = await recall_memories(
-                ctx, message, memory, steps, trigger, on_step
-            )
+            try:
+                async with asyncio.timeout_at(tool_deadline):
+                    rev = await revision.resolve_turn_rev(ctx, java)
+                    if rev is not None:
+                        memory_hits = await recall_memories(
+                            ctx, message, memory, steps, trigger, on_step, graph_rev=rev,
+                        )
+            except TimeoutError:
+                logger.warning("规则召回超时，本轮跳过")
     ctx.turn.memory_hits = memory_hits
+    recall = RecallSession(memory, revision) if mode == "agent_only" and memory is not None else None
 
     policy = ToolExecutionState()
     policy.upstream_deadline = tool_deadline
@@ -327,6 +353,7 @@ async def run_agent_turn(
             ctx, message, java, llm, memory, steps, started, on_step, policy, progress,
             settings.tool_retry_enabled if retry_enabled is None else retry_enabled,
             settings.tool_stall_guard_enabled if stall_guard_enabled is None else stall_guard_enabled,
+            revision, recall,
         )
     except (InternalAuthError, LLMNotConfiguredError) as exc:
         logger.error("turn_failed run_id=%s reason=%s", policy.run_id, type(exc).__name__)
@@ -334,6 +361,7 @@ async def run_agent_turn(
     finally:
         # 不依赖 commit_turn。断连或致命错误也能核对派发次数。
         ctx.turn.tool_metrics.update(
+            recall_calls=recall.calls if recall else 0, recall_rev_requests=revision.rev_requests,
             http_attempts=policy.http_attempts, retry_count=policy.retry_count,
             cache_hits=policy.cache_hits, suppressed_count=policy.suppressed_count,
             recovered_count=policy.recovered_count, failed_count=policy.failed_count,
@@ -341,8 +369,8 @@ async def run_agent_turn(
             resumed_after_candidate=progress.resumed_after_candidate,
         )
         logger.info(
-            "turn_tools run_id=%s llm=%d queries=%d metrics=%s",
-            policy.run_id, ctx.budget.llm_calls_this_turn, ctx.budget.tool_calls_this_turn,
+            "turn_tools run_id=%s mode=%s llm=%d queries=%d metrics=%s",
+            policy.run_id, mode, ctx.budget.llm_calls_this_turn, ctx.budget.tool_calls_this_turn,
             json.dumps(ctx.turn.tool_metrics, sort_keys=True),
         )
 
@@ -351,26 +379,34 @@ async def _investigate(
     ctx: AgentContext, message: str, java: JavaClient, llm: Completer,
     memory: MemoryService | None, steps: list[Step], started: float, on_step: StepHook | None,
     policy: ToolExecutionState, progress: BatchProgress, retry_enabled: bool,
-    stall_guard_enabled: bool,
+    stall_guard_enabled: bool, revision: RecallState, recall: RecallSession | None,
 ) -> AgentResponse:
     nav_commands: list[UICmd] = []
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": agent_system(ctx, ctx.turn.memory_hits)},
+        {"role": "system", "content": agent_system(ctx, ctx.turn.memory_hits, recall_enabled=recall is not None)},
         *ctx.to_llm_messages(),
     ]
 
+    profile_prompt = ""
     if memory is not None and memory.enabled:
         try:
-            profile = await memory.profile_context(ctx.user_id, ctx.project_id)
+            async with asyncio.timeout(settings.memory_recall_timeout):
+                profile = await memory.profile_context(ctx.user_id, ctx.project_id)
             if profile:
-                messages[0]["content"] += render_profile(profile)
+                profile_prompt = render_profile(profile)
+                messages[0]["content"] += profile_prompt
+        except InternalAuthError:
+            raise
         except Exception:
-            logger.warning("画像读取失败，本轮跳过画像", exc_info=True)
+            logger.warning("画像读取失败，本轮跳过画像")
         ids = [h.id for h in ctx.turn.memory_hits[:PROMPT_MEMORY_LIMIT]]
         if ids:
-            await memory.mark_used(ids)
+            await mark_exposed(memory, ids)
 
-    findings = _Findings(_seed_known(ctx, ctx.turn.retrieval), messages)
+    findings = _Findings(_seed_known(ctx, ctx.turn.retrieval), messages, revision, recall)
+    if ctx.turn.memory_hits:
+        findings.system_without_hits = agent_system(ctx) + profile_prompt
+    tools = tool_definitions(recall_enabled=recall is not None)
     evidence, envelopes = findings.evidence, findings.envelopes
     if ctx.method_uid:
         await _prefetch_locked_method(ctx, java, messages, findings, policy, steps, on_step)
@@ -378,14 +414,16 @@ async def _investigate(
     force_reason = "本轮调查预算已用完"
     try:
         while not _exhausted(ctx) and not policy.expired():
-            findings.start_plan()
-            result = await _ask(ctx, messages, llm, steps, on_step=on_step)
+            await findings.start_plan()
+            result = await _ask(ctx, messages, llm, steps, tools=tools, on_step=on_step)
             _remember(ctx, messages, result)
             if not result.tool_calls:
                 force_reason = "上一次没有给出结构化回答"
                 break
 
-            for index, call in enumerate(result.tool_calls):
+            index = 0
+            while index < len(result.tool_calls):
+                call = result.tool_calls[index]
                 if call.name == ANSWER:
                     explanation = await _accept_answer(call, findings, java, ctx)
                     if explanation is not None:
@@ -420,14 +458,14 @@ async def _investigate(
                     changed = before != (ctx.focus, tuple(ctx.focus_stack))
                     kind = "moved" if changed else ("invalid" if command is None else "unchanged")
                 else:
-                    # 已收到的批次必须逐个结清。预算只阻止新的外发，不阻止缓存命中。
-                    kind, content = await _run_call(
-                        ctx, call, java, findings, policy, steps, on_step, retry_enabled,
+                    index = await _read_segment(
+                        ctx, result.tool_calls, index, java, findings, policy, steps, on_step,
+                        retry_enabled, progress,
                     )
+                    continue
                 _append_tool(ctx, messages, call, content)
-                if call.name in TOOLS and kind not in ("invalid", "budget"):
-                    findings.material_indices.append(len(messages) - 1)
                 progress.observe(kind, call, content)
+                index += 1
 
             stalled = progress.finish_batch()
             if stalled:
@@ -485,7 +523,7 @@ async def _ask(
         "rawResponse": result.text,
         # 连 arguments 一起留：`answer` 的结构化输出只在 tool_call 里，
         # 不存就没法在评测里数「引用越界」——落库的 citations 已经被过滤过了。
-        "toolCalls": [{"name": c.name, "arguments": c.arguments} for c in result.tool_calls],
+        "toolCalls": [{"name": c.name, "arguments": _audit_arguments(c)} for c in result.tool_calls],
         # 收尾那次要能认出来：DeepSeek 会**无视**强制指定函数的 tool_choice，
         # 不记录的话「为什么退化成模板」只能靠猜。
         "toolChoice": tool_choice,
@@ -496,7 +534,7 @@ async def _ask(
     detail = f"规划#{ctx.budget.llm_calls_this_turn}"
     if result.tool_calls:
         detail += "：" + "、".join(
-            c.name if c.name in TOOLS or c.name in (ANSWER, CLARIFY, NAVIGATE) else "unknown_tool"
+            c.name if c.name in TOOLS or c.name in (ANSWER, CLARIFY, NAVIGATE, RECALL) else "unknown_tool"
             for c in result.tool_calls
         )
     _add_step(steps, on_step, StepType.PLAN, detail, _ms(started))
@@ -506,18 +544,88 @@ async def _ask(
 # ==================== 单次工具调用 ====================
 
 
-async def _run_call(
-    ctx: AgentContext, call: ToolCall, java: JavaClient, findings: _Findings,
+def _segment_end(calls: tuple[ToolCall, ...], start: int, remaining: int) -> int:
+    """每段至多一个 Java 查询，保留代码工具间的已知实体、缓存和重试顺序。
+
+    overview 本身可提供图版本，优先串行复用。额度紧张时按原顺序逐个处理，
+    避免记忆预占抢走排在前面的 Java 调用额度。即使预算为零也要结清缓存命中。
+    """
+    code_seen = False
+    end = start
+    while end < min(len(calls), start + max(1, remaining)):
+        name = calls[end].name
+        if name != RECALL:
+            if name == "overview" or name not in TOOLS or code_seen or not TOOLS[name].cacheable:
+                break
+            code_seen = True
+        end += 1
+    return max(start + 1, end)
+
+
+async def _read_segment(
+    ctx: AgentContext, calls: tuple[ToolCall, ...], start: int, java: JavaClient, findings: _Findings,
     policy: ToolExecutionState, steps: list[Step], on_step: StepHook | None,
-    retry_enabled: bool, *, prefetch: bool = False,
+    retry_enabled: bool, progress: BatchProgress,
+) -> int:
+    recall = findings.recall
+    remaining = ctx.budget.tool_calls_limit - ctx.budget.tool_calls_this_turn
+    end = _segment_end(calls, start, remaining) if recall else start + 1
+    requests: dict[int, RecallRequest] = {}
+    code: ToolOutcome | None = None
+    code_ms = 0
+
+    async def fetch_code(call: ToolCall) -> None:
+        nonlocal code, code_ms
+        started = time.perf_counter()
+        code = await policy.execute(call, ctx, java, findings.known, retry_enabled=retry_enabled)
+        code_ms = _ms(started)
+
+    jobs = []
+    for i in range(start, end):
+        call = calls[i]
+        if recall and call.name == RECALL:
+            requests[i] = request = recall.reserve(ctx, call, policy)
+            if request.dispatched:
+                jobs.append(recall.fetch(request, ctx, java, policy))
+        else:
+            jobs.append(fetch_code(call))
+    if len(jobs) == 1:
+        await jobs[0]
+    elif jobs:
+        # gather 遇到致命错误默认不取消兄弟任务。显式回收，并保持原异常类型。
+        tasks = [asyncio.create_task(job) for job in jobs]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    if code and code.env is not None:
+        findings.revision.observe(code.env)
+    for i in range(start, end):
+        call = calls[i]
+        transcript = None
+        if recall and i in requests:
+            reply = recall.commit(ctx, requests[i], policy.run_id)
+            kind, content, transcript = reply.kind, reply.content, reply.transcript
+            _add_step(steps, on_step, StepType.TOOL, f"{RECALL}({reply.status})", reply.latency_ms)
+            if kind == "success":
+                findings.recall_indices.append(len(findings.messages))
+        else:
+            assert code is not None
+            kind, content = _commit_code(ctx, call, findings, code, steps, on_step, code_ms)
+            if call.name in TOOLS and kind not in ("invalid", "budget"):
+                findings.material_indices.append(len(findings.messages))
+        _append_tool(ctx, findings.messages, call, content, transcript=transcript)
+        progress.observe(kind, call, content)
+    return end
+
+
+def _commit_code(
+    ctx: AgentContext, call: ToolCall, findings: _Findings, outcome: ToolOutcome,
+    steps: list[Step], on_step: StepHook | None, elapsed: int,
 ) -> tuple[str, str]:
-    """重试只发生在 policy 内。这里按最终结果处理一步展示和一份审计。"""
-    started = time.perf_counter()
-    outcome = await policy.execute(
-        call, ctx, java, findings.known, retry_enabled=retry_enabled, prefetch=prefetch,
-    )
-    if prefetch and outcome.kind != "success":
-        return outcome.kind, ""
 
     if outcome.env is not None:
         rendered = render_bounded_tool_result(outcome.env, MAX_TOOL_MESSAGE_CHARS)
@@ -528,7 +636,7 @@ async def _run_call(
         content = bound_tool_content(outcome.error, MAX_TOOL_MESSAGE_CHARS)
 
     name = call.name if call.name in TOOLS else "unknown_tool"
-    _add_step(steps, on_step, StepType.TOOL, f"{name}({outcome.kind})", _ms(started))
+    _add_step(steps, on_step, StepType.TOOL, f"{name}({outcome.kind})", elapsed)
     return outcome.kind, content
 
 
@@ -543,10 +651,11 @@ async def _prefetch_locked_method(
             {"methodUid": ctx.method_uid, "maxLines": DEFAULT_METHOD_MAX_LINES}, ensure_ascii=False,
         ),
     )
-    kind, content = await _run_call(
-        ctx, call, java, findings, policy, steps, on_step, retry_enabled=False, prefetch=True,
-    )
-    if kind == "success":
+    started = time.perf_counter()
+    outcome = await policy.execute(call, ctx, java, findings.known, retry_enabled=False, prefetch=True)
+    if outcome.kind == "success" and outcome.env is not None:
+        findings.revision.observe(outcome.env)
+        _, content = _commit_code(ctx, call, findings, outcome, steps, on_step, _ms(started))
         messages.append(LLMResult(content=None, tool_calls=(call,)).to_message())
         messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
         findings.material_indices.append(len(messages) - 1)
@@ -562,7 +671,7 @@ async def _force_answer(
     reason: str,
 ) -> AgentResponse:
     """只给 answer + required，防止模型忽略指定工具，再次发起调查。"""
-    findings.start_plan()
+    await findings.start_plan()
     envelopes, evidence = findings.envelopes, findings.evidence
     nudge = {
         "role": "system",
@@ -884,24 +993,30 @@ def _response(
 # ==================== 消息流 ====================
 
 
+def _audit_arguments(call: ToolCall) -> str:
+    # 补查可能直接引用上次召回的正文。持久记录只保留调用配对，不转存查询内容。
+    return "{}" if call.name == RECALL else call.arguments
+
+
 def _remember(ctx: AgentContext, messages: list[dict[str, Any]], result: LLMResult) -> None:
-    """把模型这次说的话原样记进两条流：在途的 `messages` 和持久化的 `ctx.messages`。"""
+    """本轮消息保留完整调用，持久转录移除记忆工具的查询参数。"""
     messages.append(result.to_message())
     ctx.append_message(ChatMessage(
         role=MessageRole.ASSISTANT,
         content=result.content,
-        tool_calls=list(result.tool_calls) or None,
+        tool_calls=[c.model_copy(update={"arguments": _audit_arguments(c)}) for c in result.tool_calls] or None,
     ))
 
 
 def _append_tool(
-    ctx: AgentContext, messages: list[dict[str, Any]], call: ToolCall, content: str
+    ctx: AgentContext, messages: list[dict[str, Any]], call: ToolCall, content: str,
+    *, transcript: str | None = None,
 ) -> None:
     content = bound_tool_content(content, MAX_TOOL_MESSAGE_CHARS)
     messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
     ctx.append_message(ChatMessage(
         role=MessageRole.TOOL,
-        content=content,
+        content=content if transcript is None else transcript,
         name=call.name,
         tool_call_id=call.id,
     ))
@@ -1001,7 +1116,9 @@ def _uids_in(envelopes: list[ToolEnvelope]) -> set[str]:
     return uids
 
 
-async def _class_uids(java: JavaClient, ctx: AgentContext, graph_rev: int) -> set[str]:
+async def _class_uids(
+    java: JavaClient, ctx: AgentContext, graph_rev: int, revision: RecallState,
+) -> set[str]:
     """项目类名表（最多 200 项）。**只进内存、不进 prompt、不扣工具预算**。
 
     只在本轮读过源码、且源码里出现了花名册里没有的类名时才补这一次 ——
@@ -1016,6 +1133,7 @@ async def _class_uids(java: JavaClient, ctx: AgentContext, graph_rev: int) -> se
     except (ToolError, ToolTransportError, ToolContractError) as e:
         logger.info("补全类名表失败，引用只能按已知实体校验：%s", type(e).__name__)
         return set()
+    revision.observe(env)
     if not env.ok or env.data is None or env.graph_rev != graph_rev:
         return set()
     # 不假设 data 一定是 list[ClassNode]：走通用采集，非清单形状自然得空集
@@ -1056,7 +1174,9 @@ async def _source_uids(
     uids = _uids_in(findings.envelopes)
     if not hits <= uids:
         if findings.roster is None:
-            findings.roster = await _class_uids(java, ctx, findings.envelopes[-1].graph_rev)
+            findings.roster = await _class_uids(
+                java, ctx, findings.envelopes[-1].graph_rev, findings.revision,
+            )
         uids.update(findings.roster)
     return hits & uids
 

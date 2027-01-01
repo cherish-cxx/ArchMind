@@ -427,13 +427,13 @@ def hit(text: str = "上次说过：下单先到 Controller") -> MemoryHit:
                      subject_uids=(ORDER_CONTROLLER,), score=0.9)
 
 
-async def test_memory_hits_go_into_system_prompt():
+async def test_rule_based_memory_hits_go_into_system_prompt():
     """无锚点 + 第 0 轮 = cold_start，召回结果必须进系统提示。"""
     memory = FakeMemory([hit()])
     llm = FakeLLM([reply(tool_call("a1", "answer", ANSWER_ARGS))])
     context = ctx()
     await run_agent_turn(context, "这个项目的下单流程呢", FakeJava(ok_overview()),
-                         llm, memory=memory)
+                         llm, memory=memory, recall_mode="rule_based")
 
     system = llm.calls[0]["messages"][0]["content"]
     assert "上次说过：下单先到 Controller" in system

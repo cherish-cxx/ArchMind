@@ -137,6 +137,8 @@ class TurnArtifacts:
     tool_results: list[ToolResult] = dc_field(default_factory=list)
     # 仅供本轮日志和评测使用，不将查询参数、缓存或计数写入快照。
     tool_metrics: dict[str, int] = dc_field(default_factory=dict)
+    # 仅限本轮诊断和隔离评测，含交付 ID，不输出到 SSE 和常规日志。
+    recall_events: list[dict[str, Any]] = dc_field(default_factory=list)
     evidence: list[str] = dc_field(default_factory=list)
 
     headline: str | None = None
