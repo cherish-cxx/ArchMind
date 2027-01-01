@@ -95,7 +95,7 @@ class MemoryStore:
     ) -> list[ScoredPoint]:
         """混合检索。**只返回 active** —— 失效记忆不该出现在任何召回里。"""
         if not await self._client.collection_exists(self._collection):
-            return []
+            raise LookupError("记忆索引尚未就绪")
 
         flt = Filter(must=[
             FieldCondition(key="userId", match=MatchValue(value=user_id)),

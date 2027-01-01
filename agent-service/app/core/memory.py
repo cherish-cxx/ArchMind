@@ -7,8 +7,13 @@
 import asyncio
 import logging
 import re
+from dataclasses import dataclass, field
+from typing import Literal
 
+import httpx
+from qdrant_client.http.exceptions import ResponseHandlingException
 from qdrant_client.models import PointStruct, SparseVector
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from app.config import settings
 from app.models.memory import (
@@ -23,6 +28,7 @@ from app.store.index_repo import IndexRepo
 from app.store.memory_repo import MemoryRepo, preference_slot
 from app.store.orm import Memory
 from app.tools.embed_client import EmbedClient
+from app.tools.java_client import InternalAuthError
 from app.tools.memory_store import MemoryStore, point_id
 
 # : 日志logging来自上面的import logging
@@ -219,7 +225,26 @@ def render_memories(hits: list[MemoryHit] | None) -> str:
         lines.append(f"- [{hit.label}] {hit.text}")
     return "\n".join(lines)
 
-#：定义一个类：MemoryService，参数是repo，store，embed
+@dataclass(frozen=True)
+class RecallResult:
+    """只包含通过可见性校验的命中，不能从空结果推断其他租户或版本的存在。"""
+
+    status: Literal["ok", "empty", "unavailable", "timeout", "duplicate", "budget_exceeded"]
+    hits: list[MemoryHit] = field(default_factory=list)
+    reason: str | None = None
+
+
+def _is_timeout(error: BaseException | None) -> bool:
+    """EmbedClient 用 raise from 包装 HTTP 异常，Qdrant 另用 source。"""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, (TimeoutError, httpx.TimeoutException, PoolTimeout)):
+            return True
+        error = error.source if isinstance(error, ResponseHandlingException) else error.__cause__
+    return False
+
+
 class MemoryService:
     def __init__(
         self, repo: MemoryRepo, store: MemoryStore, embed: EmbedClient
@@ -361,41 +386,56 @@ class MemoryService:
         try:
             await self._repo.mark_used(list(dict.fromkeys(ids)))
         except Exception:
-            logger.warning("回写记忆使用次数失败", exc_info=True)
+            logger.warning("回写记忆使用次数失败")
 
     async def recall(
         self, user_id: int, project_id: int, query: str, *,
         graph_rev: int | None = None, k: int | None = None,
     ) -> list[MemoryHit]:
-        """向量只决定候选顺序，图版本来自本轮，正文和可见性只认数据库。"""
-        if not self.enabled or not query.strip() or not graph_rev or graph_rev < 1:
-            return []
+        """保留规则模式和旧检索评测的列表接口。"""
+        result = await self.recall_result(user_id, project_id, query, graph_rev=graph_rev, k=k)
+        return result.hits
+
+    async def recall_result(
+        self, user_id: int, project_id: int, query: str, *,
+        graph_rev: int | None, k: int | None,
+    ) -> RecallResult:
+        """向量只决定候选顺序，正文和可见性只认数据库。三段 I/O 共享剩余时限。"""
+        if not self.enabled:
+            return RecallResult("unavailable", reason="disabled")
+        if type(graph_rev) is not int or graph_rev <= 0:
+            return RecallResult("unavailable", reason="invalid_revision")
+        if not query.strip():
+            return RecallResult("unavailable", reason="invalid_query")
+        stage = "embedding"
         try:
             timeout = settings.memory_recall_timeout
-            vectors = await self._embed.embed([query], timeout=timeout)
-            if not vectors:
-                return []
-            dense, sparse = vectors[0]
-            points = await asyncio.wait_for(
-                self._store.query(user_id, project_id, dense, sparse, limit=k), timeout,
-            )
-            scores = {}
-            for point in points:
-                mid = (point.payload or {}).get("memoryId")
-                if type(mid) is int and 0 < mid < 2**63:
-                    scores.setdefault(mid, float(point.score or 0))
-            if not scores:
-                return []
-            rows = await asyncio.wait_for(
-                self._index_repo.active_facts(user_id, project_id, list(scores), graph_rev),
-                timeout,
-            )
+            async with asyncio.timeout(timeout):
+                vectors = await self._embed.embed([query], timeout=timeout)
+                if not vectors or not vectors[0][0]:
+                    return RecallResult("unavailable", reason=stage)
+                dense, sparse = vectors[0]
+                stage = "vector_store"
+                points = await self._store.query(user_id, project_id, dense, sparse, limit=k)
+                scores = {}
+                for point in points:
+                    mid = (point.payload or {}).get("memoryId")
+                    if type(mid) is int and 0 < mid < 2**63:
+                        scores.setdefault(mid, float(point.score or 0))
+                if not scores:
+                    return RecallResult("empty")
+                stage = "database"
+                rows = await self._index_repo.active_facts(
+                    user_id, project_id, list(scores), graph_rev,
+                )
             by_id = {row.id: row for row in rows}
-            return [
+            hits = [
                 MemoryHit(id=mid, text=row.text, type=MemoryType(row.type),
                           subject_uids=tuple(row.subject_uids or ()), score=score)
                 for mid, score in scores.items() if (row := by_id.get(mid)) is not None
             ]
-        except Exception:
-            logger.warning("召回记忆失败，本轮不注入", exc_info=True)
-            return []
+            return RecallResult("ok" if hits else "empty", hits)
+        except InternalAuthError:
+            raise
+        except Exception as exc:
+            return RecallResult("timeout" if _is_timeout(exc) else "unavailable", reason=stage)

@@ -94,12 +94,13 @@ class ToolEnvelope(CamelModel, Generic[T]):
     一旦缺失就默认成 False，会把「被截断」讲成「完整」—— 这是最难发现的错误。
     """
 
-    ok: bool
+    ok: bool = Field(strict=True)
     data: T | None = None
     evidence: list[Evidence] = []   # Java 侧必定是 List.of() / new ArrayList<>()，不会是 null
     truncated: bool
     note: str | None = None
-    graph_rev: int = 0              # 0 是合法值（表示从未落图），不是错误
+    # 此字段也决定项目事实的可见范围，禁止把布尔值或数字字符串转成版本。
+    graph_rev: int = Field(default=0, strict=True)  # 0 表示从未落图或取值失败
 
 
 # ==================== 公共积木 ====================

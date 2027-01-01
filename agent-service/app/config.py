@@ -1,6 +1,8 @@
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote_plus
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # .env 用**绝对路径**。默认的 ".env" 是相对「当前工作目录」解析的 ——
@@ -8,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Redis 连成本机 localhost:6379、DEEPSEEK_API_KEY 变成空串，而且不报任何错。
 # 从代码文件定位就没这个问题：无论从哪启动，都指向 agent-service/.env。
 _ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+RecallMode = Literal["disabled", "rule_based", "agent_only"]
 
 
 class Settings(BaseSettings):
@@ -102,13 +105,17 @@ class Settings(BaseSettings):
 
     # ── 记忆（R5）──────────────────────────────────────────────────────────
     # 总开关：关掉时既不写也不读，已有记忆保留。默认关，灰度用。
-    # enabled（已启动）
     memory_enabled: bool = False
+    # 仅控制项目事实的读取，画像和写入仍由总开关控制。
+    memory_recall_mode: RecallMode = "agent_only"
+    memory_recall_max_calls: int = Field(3, ge=0)
+    memory_recall_max_items: int = Field(5, ge=0)
+    memory_recall_max_chars: int = Field(600, ge=0)
     # 记忆用**独立集合**：和类索引共用时，重新分析按 rev 清理会把记忆一起删掉
     qdrant_memory_collection: str = "archmind_memories"
-    memory_top_k: int = 3
+    memory_top_k: int = Field(3, gt=0)
     # 比类检索的 8s 更短：记忆挂了应该像没做记忆一样，不能拖住这一轮
-    memory_recall_timeout: float = 3.0
+    memory_recall_timeout: float = Field(3.0, gt=0, allow_inf_nan=False)
     # 会话结算：空闲多久才认为"这段对话结束了"
     memory_settle_idle_minutes: int = 30
     # 少于这个轮数的会话不结算（一轮的会话没有"结论"可留）
